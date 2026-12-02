@@ -1,0 +1,3 @@
+# scripts that run on Linux/macOS must keep LF endings on a Windows checkout
+*.sh text eol=lf
+Makefile text eol=lf

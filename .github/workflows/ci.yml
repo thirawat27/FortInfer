@@ -1,0 +1,148 @@
+name: CI
+
+# Build + unit tests on Windows, Linux and macOS for every push / PR.
+# On a v* tag the same jobs also package release binaries, and the release
+# job attaches them (plus the Windows installer) to a GitHub Release.
+# GPU tests skip themselves on the GitHub runners (no NVIDIA driver).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # portable CPU baselines for published binaries (local builds default to native)
+  X86_ARCH: x86-64-v3   # AVX2 + FMA (Haswell / Zen 1 and newer)
+  ARM_ARCH: apple-m1
+
+jobs:
+  windows:
+    name: Windows (MSYS2 UCRT64 gfortran)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc-fortran
+      - name: Put gfortran on PATH
+        shell: pwsh
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build + unit tests
+        shell: pwsh
+        run: |
+          gfortran --version
+          ./build.ps1 -Test -Arch $env:X86_ARCH
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ver = '${{ github.ref_name }}'.TrimStart('v')
+          New-Item -ItemType Directory -Force dist/fortinfer | Out-Null
+          Copy-Item build/release/fortinfer.exe, README.md dist/fortinfer/
+          Compress-Archive -Path dist/fortinfer -DestinationPath dist/fortinfer-windows-x86_64.zip
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
+            if (-not (Test-Path "$inno\ISCC.exe")) { choco install innosetup -y --no-progress }
+            $env:PATH = "$inno;$env:PATH"
+          }
+          iscc "/DAppVersion=$ver" "/DSourceExe=$PWD\build\release\fortinfer.exe" "/O$PWD\dist" installer/fortinfer.iss
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: dist-windows
+          path: |
+            dist/fortinfer-windows-x86_64.zip
+            dist/fortinfer-setup-x86_64.exe
+
+  linux:
+    name: Linux (gfortran 15)
+    runs-on: ubuntu-latest
+    # Debian bookworm + GCC 15: glibc 2.36, so the binary also runs on older distros
+    container: gcc:15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + unit tests (make)
+        run: |
+          gfortran --version
+          make -j"$(nproc)" test ARCH=$X86_ARCH
+          ldd build/linux/release/fortinfer || true
+      - name: Build + unit tests (CMake)
+        run: |
+          apt-get update -qq && apt-get install -y -qq cmake >/dev/null
+          cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DFORTINFER_ARCH=$X86_ARCH
+          cmake --build build/cmake -j"$(nproc)"
+          ctest --test-dir build/cmake --output-on-failure
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist/fortinfer
+          cp build/linux/release/fortinfer README.md install.sh dist/fortinfer/
+          tar -C dist -czf dist/fortinfer-linux-x86_64.tar.gz fortinfer
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: dist-linux
+          path: dist/fortinfer-linux-x86_64.tar.gz
+
+  macos:
+    name: macOS (Homebrew gfortran, arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gfortran
+        run: |
+          brew list gcc >/dev/null 2>&1 || brew install gcc
+          FC=$(ls "$(brew --prefix)"/bin/gfortran-[0-9]* | sort -V | tail -1)
+          echo "FC=$FC" >> "$GITHUB_ENV"
+          "$FC" --version
+      - name: Build + unit tests
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" test FC="$FC" ARCH=$ARM_ARCH
+          otool -L build/darwin/release/fortinfer
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist/fortinfer
+          cp build/darwin/release/fortinfer README.md install.sh dist/fortinfer/
+          tar -C dist -czf dist/fortinfer-macos-arm64.tar.gz fortinfer
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: dist-macos
+          path: dist/fortinfer-macos-arm64.tar.gz
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/* \
+            --repo "${{ github.repository }}" --title "FortInfer ${{ github.ref_name }}" --generate-notes

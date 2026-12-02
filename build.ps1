@@ -7,11 +7,15 @@
   ./build.ps1 -Test      # also build and run test_math
   ./build.ps1 -Ptx       # regenerate src/fortinfer_cuda_ptx.f90 from gpu/kernels.cu
                          # (needs nvcc + MSVC; the generated file is checked in)
+  ./build.ps1 -Arch x86-64-v3   # portable -march for release packages (default: native)
+  ./build.ps1 -OutDir build/ci  # build somewhere else (e.g. while fortinfer.exe is running)
 #>
 param(
   [switch]$Debug,
   [switch]$Test,
-  [switch]$Ptx
+  [switch]$Ptx,
+  [string]$Arch = 'native',
+  [string]$OutDir = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -40,10 +44,11 @@ if ($Debug) {
   $flags = $common + @('-O0', '-g', '-fcheck=all', '-fbacktrace', '-ffpe-trap=invalid,zero')
   $out = 'build/debug'
 } else {
-  $flags = $common + @('-O3', '-march=native', '-ffast-math', '-funroll-loops',
-                       '-fopenmp', '-static')
+  $flags = $common + @('-O3', '-ffast-math', '-funroll-loops', '-fopenmp', '-static')
+  if ($Arch) { $flags += "-march=$Arch" }
   $out = 'build/release'
 }
+if ($OutDir) { $out = $OutDir }
 New-Item -ItemType Directory -Force $out | Out-Null
 
 $sources = @(

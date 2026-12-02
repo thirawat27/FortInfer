@@ -1682,3 +1682,111 @@ extern "C" __global__ void fi_attn_combine(const float* part, float* out, int hd
     }
     out[((long long)k * nh + h) * hd + d] = acc / L;
 }
+
+// ---------------------------------------------------------------------------
+// Tensor-core mat-mul for F16 / BF16 weights (prefill, sm_80+).
+// mma.sync m16n8k16 f16/bf16 -> f32.  Block = 4 warps, tile = 64 rows x 64
+// tokens, k-step 32.  Activations are converted from FP32 to f16 (bf16 for
+// BF16 weights) while staged; the next k-step of W and X is prefetched into
+// registers during the mma of the current one.  Shared rows are padded to 40
+// halves so fragment loads are conflict-free.
+//   Launch: grid (ceil(n_out/64), ceil(ntok/64)), block 128.  n_in % 32 == 0,
+//   W rows and X 16-byte aligned.
+__device__ __forceinline__ unsigned short f2bf(float f) {          // round to nearest even
+    unsigned u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (unsigned short)(u >> 16);
+}
+__device__ __forceinline__ void mma_bf16_16816(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+template <bool BF>
+__device__ __forceinline__ void tch_generic(const u8* W, long long row_bytes, int n_in, int n_out,
+                                            const float* X, float* Y, int ntok) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short ws[64][40];
+    __shared__ __align__(16) unsigned short xs[64][40];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tq = lane & 3;
+    const int row0 = blockIdx.x * 64, t0 = blockIdx.y * 64, nt = min(64, ntok - t0);
+    const int lr = tid >> 1, lk = 16 * (tid & 1);                   // loader: row, 16 k values
+    const u8* wrow = W + (long long)min(row0 + lr, n_out - 1) * row_bytes;
+    const bool xv = lr < nt;
+    const float* xrow = X + (long long)(t0 + (xv ? lr : 0)) * n_in;
+    uint4 w0, w1;
+    float4 x0, x1, x2, x3;
+    auto load = [&](int k0) {
+        const uint4* wp = reinterpret_cast<const uint4*>(wrow + 2LL * (k0 + lk));
+        w0 = wp[0]; w1 = wp[1];
+        const float4* xp = reinterpret_cast<const float4*>(xrow + k0 + lk);
+        x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+    };
+    auto pk = [&](float lo, float hi) -> unsigned {
+        return BF ? ((unsigned)f2bf(lo) | ((unsigned)f2bf(hi) << 16)) : pack_h2(lo, hi);
+    };
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
+
+    load(0);
+    for (int k0 = 0; k0 < n_in; k0 += 32) {
+        __syncthreads();
+        *reinterpret_cast<uint4*>(&ws[lr][lk]) = w0;
+        *reinterpret_cast<uint4*>(&ws[lr][lk + 8]) = w1;
+        uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = h0;
+        if (xv) {
+            h0 = make_uint4(pk(x0.x, x0.y), pk(x0.z, x0.w), pk(x1.x, x1.y), pk(x1.z, x1.w));
+            h1 = make_uint4(pk(x2.x, x2.y), pk(x2.z, x2.w), pk(x3.x, x3.y), pk(x3.z, x3.w));
+        }
+        *reinterpret_cast<uint4*>(&xs[lr][lk]) = h0;
+        *reinterpret_cast<uint4*>(&xs[lr][lk + 8]) = h1;
+        if (k0 + 32 < n_in) load(k0 + 32);
+        __syncthreads();
+        const int ra = 16 * warp + g;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            unsigned a[4];
+            a[0] = *reinterpret_cast<const unsigned*>(&ws[ra][kk + 2 * tq]);
+            a[1] = *reinterpret_cast<const unsigned*>(&ws[ra + 8][kk + 2 * tq]);
+            a[2] = *reinterpret_cast<const unsigned*>(&ws[ra][kk + 8 + 2 * tq]);
+            a[3] = *reinterpret_cast<const unsigned*>(&ws[ra + 8][kk + 8 + 2 * tq]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned b0 = *reinterpret_cast<const unsigned*>(&xs[8 * j + g][kk + 2 * tq]);
+                unsigned b1 = *reinterpret_cast<const unsigned*>(&xs[8 * j + g][kk + 8 + 2 * tq]);
+                if (BF) mma_bf16_16816(acc[j], a, b0, b1);
+                else    mma_f16_16816(acc[j], a, b0, b1);
+            }
+        }
+    }
+    const int ra = row0 + 16 * warp + g, rb = ra + 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int tA = 8 * j + 2 * tq;
+        if (tA < nt) {
+            if (ra < n_out) Y[(long long)(t0 + tA) * n_out + ra] = acc[j][0];
+            if (rb < n_out) Y[(long long)(t0 + tA) * n_out + rb] = acc[j][2];
+        }
+        if (tA + 1 < nt) {
+            if (ra < n_out) Y[(long long)(t0 + tA + 1) * n_out + ra] = acc[j][1];
+            if (rb < n_out) Y[(long long)(t0 + tA + 1) * n_out + rb] = acc[j][3];
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+fi_tc_f16(const u8* W, long long row_bytes, int n_in, int n_out, const float* X, float* Y, int ntok) {
+    tch_generic<false>(W, row_bytes, n_in, n_out, X, Y, ntok);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fi_tc_bf16(const u8* W, long long row_bytes, int n_in, int n_out, const float* X, float* Y, int ntok) {
+    tch_generic<true>(W, row_bytes, n_in, n_out, X, Y, ntok);
+}

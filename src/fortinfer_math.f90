@@ -65,10 +65,20 @@ contains
     bf16_to_single = transfer(ishft(iand(h, 65535_i32), 16), 1.0_sp)
   end function bf16_to_single
 
-  !> Little-endian fp16 stored in two bytes.
+  !> Little-endian fp16 stored in two bytes (quantization scales).  Branchless:
+  !> for normal halves the exponent/mantissa bits shifted into binary32 position
+  !> and scaled by 2^112 give the exact value; subnormals use the integer
+  !> mantissa.  inf/NaN, which scales never hold, are not handled (use
+  !> half_to_single for general data).
   elemental real(sp) function f16_bytes(lo, hi)
     integer(i8), intent(in) :: lo, hi
-    f16_bytes = half_to_single(ior(u8(lo), ishft(u8(hi), 8)))
+    integer(i32) :: h
+    h = ior(u8(lo), ishft(u8(hi), 8))
+    ! subnormal halves via the integer mantissa (flush-to-zero safe under -ffast-math)
+    f16_bytes = merge(real(iand(h, 1023_i32), sp) * 5.9604644775390625e-8_sp, &
+                      transfer(ishft(iand(h, 32767_i32), 13), 1.0_sp) * 5.192296858534828e33_sp, &
+                      iand(h, 31744_i32) == 0)
+    f16_bytes = transfer(ior(transfer(f16_bytes, 0_i32), ishft(iand(h, 32768_i32), 16)), 1.0_sp)
   end function f16_bytes
 
   ! ------------------------------------------------------- GGML type table --
@@ -492,6 +502,10 @@ contains
       call matvec_q5x(w%q(:, j0:j1), w%n_in, 22, 2, 16, .false., x, xs, y)
     case (ggml_q5_1)
       call matvec_q5x(w%q(:, j0:j1), w%n_in, 24, 4, 0, .true., x, xs, y)
+    case (ggml_q2_k)
+      call matvec_q2_k(w%q(:, j0:j1), w%n_in, x, y)
+    case (ggml_q3_k)
+      call matvec_q3_k(w%q(:, j0:j1), w%n_in, x, y)
     case default
       call matvec_q(w%q(:, j0:j1), w%gtype, w%n_in, x, y)
     end select
@@ -568,26 +582,27 @@ contains
     real(sp),    intent(in)  :: x(:), xs(:)
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, l, o, xo, nb
-    real(sp)     :: acc, s, d, m
+    real(sp)     :: accs, d, m, av(16)
 
     ! The nibble ops stay in int8 (no widening to int32), which vectorizes better.
+    ! av is a 16-lane vector accumulator: one horizontal sum per row instead of
+    ! one per 32-weight block.
     nb = n_in / 32
-    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, acc, s, d, m) &
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, accs, d, m, av) &
         shared(q, x, xs, y, nb, bb, qo, off, has_m)
-      acc = 0.0_sp
+      av = 0.0_sp; accs = 0.0_sp
       do b = 0, nb - 1
         o = b * bb; xo = b * 32
         d = f16_bytes(q(o + 1, j), q(o + 2, j))
         m = 0.0_sp
         if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
-        s = 0.0_sp
         do l = 1, 16
-          s = s + real(iand(q(o + qo + l, j), 15_i8), sp) * x(xo + l) &
-                + real(ishft(q(o + qo + l, j), -4), sp) * x(xo + 16 + l)
+          av(l) = av(l) + d * (real(iand(q(o + qo + l, j), 15_i8), sp) * x(xo + l) &
+                             + real(ishft(q(o + qo + l, j), -4), sp) * x(xo + 16 + l))
         end do
-        acc = acc + d * s + (m - d * real(off, sp)) * xs(b + 1)
+        accs = accs + (m - d * real(off, sp)) * xs(b + 1)
       end do
-      y(j) = acc
+      y(j) = sum(av) + accs
     end do
   end subroutine matvec_q4x
 
@@ -601,12 +616,12 @@ contains
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, l, o, xo, nb
     integer(i32) :: qh
-    real(sp)     :: acc, s, d, m, h
+    real(sp)     :: accs, d, m, av(16)
 
     nb = n_in / 32
-    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, qh, acc, s, d, m, h) &
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, qh, accs, d, m, av) &
         shared(q, x, xs, y, nb, bb, qo, off, has_m)
-      acc = 0.0_sp
+      av = 0.0_sp; accs = 0.0_sp
       do b = 0, nb - 1
         o = b * bb; xo = b * 32
         d = f16_bytes(q(o + 1, j), q(o + 2, j))
@@ -614,20 +629,16 @@ contains
         if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
         qh = ior(ior(iand(int(q(o + qo + 1, j), i32), 255_i32), ishft(iand(int(q(o + qo + 2, j), i32), 255_i32), 8)), &
                  ior(ishft(iand(int(q(o + qo + 3, j), i32), 255_i32), 16), ishft(int(q(o + qo + 4, j), i32), 24)))
-        s = 0.0_sp
+        ! fifth bits: bit l-1 (l+15) of qh adds 16 to weight l (l + 16)
         do l = 1, 16
-          s = s + real(iand(q(o + qo + 4 + l, j), 15_i8), sp) * x(xo + l) &
-                + real(ishft(q(o + qo + 4 + l, j), -4), sp) * x(xo + 16 + l)
+          av(l) = av(l) + d * ((real(iand(q(o + qo + 4 + l, j), 15_i8), sp) + &
+                                merge(16.0_sp, 0.0_sp, btest(qh, l - 1))) * x(xo + l) &
+                             + (real(ishft(q(o + qo + 4 + l, j), -4), sp) + &
+                                merge(16.0_sp, 0.0_sp, btest(qh, l + 15))) * x(xo + 16 + l))
         end do
-        ! fifth bits: + 16 x(l) where bit l-1 of qh is set
-        h = 0.0_sp
-        do l = 1, 32
-          h = h + merge(x(xo + l), 0.0_sp, btest(qh, l - 1))
-        end do
-        s = s + 16.0_sp * h
-        acc = acc + d * s + (m - d * real(off, sp)) * xs(b + 1)
+        accs = accs + (m - d * real(off, sp)) * xs(b + 1)
       end do
-      y(j) = acc
+      y(j) = sum(av) + accs
     end do
   end subroutine matvec_q5x
 
@@ -640,13 +651,13 @@ contains
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, n, l, o, xo, nb, g
     integer(i32) :: qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3
-    real(sp)     :: acc, d, dmin, s1, s2
+    real(sp)     :: accs, d, dmin, f1, f2, av(32)
 
     nb = n_in / 256
     do concurrent (j = 1:size(q, 2)) default(none) &
-        local(b, n, l, o, xo, g, qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, acc, d, dmin, s1, s2) &
+        local(b, n, l, o, xo, g, qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, accs, d, dmin, f1, f2, av) &
         shared(q, x, xs, y, nb)
-      acc = 0.0_sp
+      av = 0.0_sp; accs = 0.0_sp
       do b = 0, nb - 1
         o = b * 144
         d    = f16_bytes(q(o + 1, j), q(o + 2, j))
@@ -671,17 +682,16 @@ contains
           end if
           xo = b * 256 + n * 64
           g  = b * 8 + 2 * n + 1
-          s1 = 0.0_sp; s2 = 0.0_sp
+          f1 = d * real(sc_lo, sp); f2 = d * real(sc_hi, sp)
           do l = 1, 32
             qq = iand(int(q(o + 16 + n * 32 + l, j), i32), 255_i32)
-            s1 = s1 + real(iand(qq, 15_i32), sp) * x(xo + l)
-            s2 = s2 + real(ishft(qq, -4), sp) * x(xo + 32 + l)
+            av(l) = av(l) + f1 * real(iand(qq, 15_i32), sp) * x(xo + l) &
+                          + f2 * real(ishft(qq, -4), sp) * x(xo + 32 + l)
           end do
-          acc = acc + d * (real(sc_lo, sp) * s1 + real(sc_hi, sp) * s2) &
-                    - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
+          accs = accs - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
         end do
       end do
-      y(j) = acc
+      y(j) = sum(av) + accs
     end do
   end subroutine matvec_q4_k
 
@@ -694,13 +704,13 @@ contains
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, n, l, o, xo, nb, g
     integer(i32) :: hh, qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3
-    real(sp)     :: acc, d, dmin, s1, s2
+    real(sp)     :: accs, d, dmin, f1, f2, av(32)
 
     nb = n_in / 256
     do concurrent (j = 1:size(q, 2)) default(none) &
-        local(b, n, l, o, xo, g, qq, hh, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, acc, d, dmin, s1, s2) &
+        local(b, n, l, o, xo, g, qq, hh, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, accs, d, dmin, f1, f2, av) &
         shared(q, x, xs, y, nb)
-      acc = 0.0_sp
+      av = 0.0_sp; accs = 0.0_sp
       do b = 0, nb - 1
         o = b * 176
         d    = f16_bytes(q(o + 1, j), q(o + 2, j))
@@ -725,18 +735,17 @@ contains
           end if
           xo = b * 256 + n * 64
           g  = b * 8 + 2 * n + 1
-          s1 = 0.0_sp; s2 = 0.0_sp
+          f1 = d * real(sc_lo, sp); f2 = d * real(sc_hi, sp)
           do l = 1, 32
             qq = iand(int(q(o + 48 + n * 32 + l, j), i32), 255_i32)
             hh = iand(int(q(o + 16 + l, j), i32), 255_i32)
-            s1 = s1 + (real(iand(qq, 15_i32), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n))) * x(xo + l)
-            s2 = s2 + (real(ishft(qq, -4), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n + 1))) * x(xo + 32 + l)
+            av(l) = av(l) + f1 * (real(iand(qq, 15_i32), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n))) * x(xo + l) &
+                          + f2 * (real(ishft(qq, -4), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n + 1))) * x(xo + 32 + l)
           end do
-          acc = acc + d * (real(sc_lo, sp) * s1 + real(sc_hi, sp) * s2) &
-                    - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
+          accs = accs - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
         end do
       end do
-      y(j) = acc
+      y(j) = sum(av) + accs
     end do
   end subroutine matvec_q5_k
 
@@ -748,13 +757,13 @@ contains
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, n, l, o, xo, nb, hf, qlo, qho, sco, ll
     integer(i32) :: a, c, h
-    real(sp)     :: acc, d, s1, s2, s3, s4
+    real(sp)     :: d, f1, f2, f3, f4, av(16)
 
     nb = n_in / 256
     do concurrent (j = 1:size(q, 2)) default(none) &
-        local(b, n, l, o, xo, hf, qlo, qho, sco, ll, a, c, h, acc, d, s1, s2, s3, s4) &
+        local(b, n, l, o, xo, hf, qlo, qho, sco, ll, a, c, h, d, f1, f2, f3, f4, av) &
         shared(q, x, y, nb)
-      acc = 0.0_sp
+      av = 0.0_sp
       do b = 0, nb - 1
         o = b * 210
         d = f16_bytes(q(o + 209, j), q(o + 210, j))
@@ -762,25 +771,110 @@ contains
           qlo = o + n * 64; qho = o + 128 + n * 32; sco = o + 192 + n * 8
           xo  = b * 256 + n * 128
           do hf = 0, 1
-            s1 = 0.0_sp; s2 = 0.0_sp; s3 = 0.0_sp; s4 = 0.0_sp
+            f1 = d * real(q(sco + hf + 1, j), sp); f2 = d * real(q(sco + hf + 3, j), sp)
+            f3 = d * real(q(sco + hf + 5, j), sp); f4 = d * real(q(sco + hf + 7, j), sp)
             do l = 0, 15
               ll = hf * 16 + l
               a = iand(int(q(qlo + ll + 1, j), i32), 255_i32)
               c = iand(int(q(qlo + ll + 33, j), i32), 255_i32)
               h = iand(int(q(qho + ll + 1, j), i32), 255_i32)
-              s1 = s1 + real(ior(iand(a, 15_i32), ishft(iand(h, 3_i32), 4)) - 32, sp) * x(xo + ll + 1)
-              s2 = s2 + real(ior(iand(c, 15_i32), ishft(iand(ishft(h, -2), 3_i32), 4)) - 32, sp) * x(xo + ll + 33)
-              s3 = s3 + real(ior(ishft(a, -4), ishft(iand(ishft(h, -4), 3_i32), 4)) - 32, sp) * x(xo + ll + 65)
-              s4 = s4 + real(ior(ishft(c, -4), ishft(iand(ishft(h, -6), 3_i32), 4)) - 32, sp) * x(xo + ll + 97)
+              av(l + 1) = av(l + 1) &
+                + f1 * real(ior(iand(a, 15_i32), ishft(iand(h, 3_i32), 4)) - 32, sp) * x(xo + ll + 1) &
+                + f2 * real(ior(iand(c, 15_i32), ishft(iand(ishft(h, -2), 3_i32), 4)) - 32, sp) * x(xo + ll + 33) &
+                + f3 * real(ior(ishft(a, -4), ishft(iand(ishft(h, -4), 3_i32), 4)) - 32, sp) * x(xo + ll + 65) &
+                + f4 * real(ior(ishft(c, -4), ishft(iand(ishft(h, -6), 3_i32), 4)) - 32, sp) * x(xo + ll + 97)
             end do
-            acc = acc + d * (real(q(sco + hf + 1, j), sp) * s1 + real(q(sco + hf + 3, j), sp) * s2 + &
-                             real(q(sco + hf + 5, j), sp) * s3 + real(q(sco + hf + 7, j), sp) * s4)
           end do
         end do
       end do
-      y(j) = acc
+      y(j) = sum(av)
     end do
   end subroutine matvec_q6_k
+
+  !> Q2_K: 256-element super-blocks (84 bytes): scales(16) [low nibble scale,
+  !> high nibble min], qs(64) holding four 2-bit planes, fp16 d and dmin.
+  !> Weight n*128 + 32 jj + 16 p + l = d sc(is) q - dmin m(is), is = 8n + 2jj + p,
+  !> q = bits 2jj..2jj+1 of qs(32n + 16p + l).
+  pure subroutine matvec_q2_k(q, n_in, x, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, jj, p, l, o, xo, nb, sc, qo
+    real(sp)     :: d, dmin, f, mm, av(16)
+
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, jj, p, l, o, xo, sc, qo, d, dmin, f, mm, av) shared(q, x, y, nb)
+      av = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 84
+        d    = f16_bytes(q(o + 81, j), q(o + 82, j))
+        dmin = f16_bytes(q(o + 83, j), q(o + 84, j))
+        do n = 0, 1
+          do jj = 0, 3
+            do p = 0, 1
+              sc = u8(q(o + 1 + 8 * n + 2 * jj + p, j))
+              f  = d * real(iand(sc, 15_i32), sp)
+              mm = dmin * real(ishft(sc, -4), sp)
+              xo = b * 256 + n * 128 + 32 * jj + 16 * p
+              qo = o + 16 + 32 * n + 16 * p
+              do l = 1, 16
+                av(l) = av(l) + (f * real(iand(ishft(q(qo + l, j), -2 * jj), 3_i8), sp) - mm) * x(xo + l)
+              end do
+            end do
+          end do
+        end do
+      end do
+      y(j) = sum(av)
+    end do
+  end subroutine matvec_q2_k
+
+  !> Q3_K: 256-element super-blocks (110 bytes): hmask(32), qs(64) with four
+  !> 2-bit planes, 12 bytes of packed 6-bit scales, fp16 d.  Weight
+  !> n*128 + 32 jj + 16 p + l = d (sc(is) - 32) (q - 4 [hmask bit 4n+jj clear]),
+  !> is = 8n + 2jj + p, q = bits 2jj..2jj+1 of qs(32n + 16p + l).
+  pure subroutine matvec_q3_k(q, n_in, x, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, jj, p, l, o, xo, nb, is, lo4, hi2, qo, ho, bit
+    real(sp)     :: d, f, av(16)
+
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, jj, p, l, o, xo, is, lo4, hi2, qo, ho, bit, d, f, av) shared(q, x, y, nb)
+      av = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 110
+        d = f16_bytes(q(o + 109, j), q(o + 110, j))
+        do n = 0, 1
+          do jj = 0, 3
+            bit = 4 * n + jj
+            do p = 0, 1
+              is = 8 * n + 2 * jj + p
+              if (is < 8) then
+                lo4 = iand(u8(q(o + 97 + is, j)), 15_i32)
+              else
+                lo4 = ishft(u8(q(o + 89 + is, j)), -4)
+              end if
+              hi2 = iand(ishft(u8(q(o + 105 + iand(is, 3), j)), -2 * (is / 4)), 3_i32)
+              f  = d * real(ior(lo4, ishft(hi2, 4)) - 32, sp)
+              xo = b * 256 + n * 128 + 32 * jj + 16 * p
+              qo = o + 32 + 32 * n + 16 * p
+              ho = o + 16 * p
+              do l = 1, 16
+                av(l) = av(l) + f * real(iand(ishft(q(qo + l, j), -2 * jj), 3_i8) - &
+                                         merge(0_i8, 4_i8, btest(q(ho + l, j), bit)), sp) * x(xo + l)
+              end do
+            end do
+          end do
+        end do
+      end do
+      y(j) = sum(av)
+    end do
+  end subroutine matvec_q3_k
 
   ! --------------------------------------------------- batched mat-mul -----
 

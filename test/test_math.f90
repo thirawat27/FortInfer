@@ -133,8 +133,8 @@ contains
   !> every weight type.  Skipped when no CUDA driver / device is present.
   subroutine test_gpu_kernels()
     integer, parameter :: n_out = 45, n_tok = 37
-    integer, parameter :: types(12) = [ggml_f32, ggml_f16, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, &
-                                       ggml_q8_0, ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k]
+    integer, parameter :: types(13) = [ggml_f32, ggml_f16, ggml_bf16, ggml_q4_0, ggml_q4_1, ggml_q5_0, &
+                                       ggml_q5_1, ggml_q8_0, ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k]
     integer, parameter :: sizes(2) = [512, 2304]
     type(qmatrix_t) :: m
     real(sp), allocatable :: x(:,:), y(:,:), ref(:,:), r(:)
@@ -306,8 +306,8 @@ contains
     do j = 1, n_out
       call random_number(r(1:m%row_bytes))
       m%q(:, j) = int(int(r(1:m%row_bytes) * 256.0_sp) - 128, i8)
-      if (gt == ggml_f16) then
-        do i = 2, int(m%row_bytes), 2             ! |w| < 1: high byte 0x00..0x3B, random sign
+      if (gt == ggml_f16 .or. gt == ggml_bf16) then
+        do i = 2, int(m%row_bytes), 2             ! small |w|: high byte 0x00..0x3A, random sign
           m%q(i, j) = int(mod(int(r(i) * 1000.0), 59) + merge(128, 0, r(i - 1) < 0.5) - &
                           merge(256, 0, r(i - 1) < 0.5), i8)
         end do
@@ -323,38 +323,35 @@ contains
   !> Random K-quant / Q8_0 rows: fused kernels must equal dequant+dot.
   subroutine test_fused_kernels()
     integer, parameter :: n_in = 512, n_out = 7
-    real(sp) :: x(n_in), y(n_out), ref(n_out), xs(n_in / 32), r(1024)
-    integer(i8), allocatable :: q(:,:)
-    integer :: t, gt, bb, nb, j, b, k
-    integer, parameter :: types(3) = [ggml_q8_0, ggml_q4_k, ggml_q6_k]
-    character(len=4), parameter :: names(3) = ['q8_0', 'q4_k', 'q6_k']
+    real(sp) :: x(n_in), y(n_out), ref(n_out), r(1024)
+    type(qmatrix_t) :: w
+    integer :: t, gt, bb, nb, j, b
+    integer, parameter :: types(10) = [ggml_q8_0, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, &
+                                       ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k]
     call random_number(x); x = x - 0.5_sp
-    do k = 1, size(xs)
-      xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
-    end do
-    do t = 1, 3
+    do t = 1, size(types)
       gt = types(t); bb = ggml_block_bytes(gt); nb = n_in / ggml_block_elems(gt)
-      allocate(q(bb * nb, n_out))
+      w%gtype = gt; w%n_in = n_in; w%n_out = n_out; w%row_bytes = int(bb * nb, i64)
+      allocate(w%q(bb * nb, n_out))
       do j = 1, n_out
         call random_number(r)
-        q(:, j) = int(int(r(1:bb * nb) * 256.0_sp) - 128, i8)
-        do b = 0, nb - 1          ! sane fp16 scales (|d| ~ 1e-3)
+        w%q(:, j) = int(int(r(1:bb * nb) * 256.0_sp) - 128, i8)
+        do b = 0, nb - 1          ! sane fp16 scales (|d| ~ 1e-3): high byte of each scale field
           select case (gt)
-          case (ggml_q8_0); q(b * bb + 2, j) = int(20, i8)
-          case (ggml_q4_k); q(b * bb + 2, j) = int(20, i8); q(b * bb + 4, j) = int(20, i8)
-          case (ggml_q6_k); q(b * bb + 210, j) = int(20, i8)
+          case (ggml_q8_0, ggml_q4_0, ggml_q5_0); w%q(b * bb + 2, j) = int(20, i8)
+          case (ggml_q4_1, ggml_q5_1, ggml_q4_k, ggml_q5_k)
+            w%q(b * bb + 2, j) = int(20, i8); w%q(b * bb + 4, j) = int(20, i8)
+          case (ggml_q2_k); w%q(b * bb + 82, j) = int(20, i8); w%q(b * bb + 84, j) = int(20, i8)
+          case (ggml_q3_k); w%q(b * bb + 110, j) = int(20, i8)
+          case (ggml_q6_k); w%q(b * bb + 210, j) = int(20, i8)
           end select
         end do
-        ref(j) = qrow_dot(q(:, j), gt, n_in, x)
+        ref(j) = qrow_dot(w%q(:, j), gt, n_in, x)
       end do
-      select case (gt)
-      case (ggml_q8_0); call matvec_q8_0(q, n_in, x, y)
-      case (ggml_q4_k); call matvec_q4_k(q, n_in, x, xs, y)
-      case (ggml_q6_k); call matvec_q6_k(q, n_in, x, y)
-      end select
-      call check('fused ' // names(t) // ' == dequant+dot', &
+      call matvec(w, x, y)
+      call check('fused ' // trim(ggml_type_name(gt)) // ' == dequant+dot', &
                  maxval(abs(y - ref)) <= 1e-4_sp * max(1.0_sp, maxval(abs(ref))))
-      deallocate(q)
+      deallocate(w%q)
     end do
   end subroutine test_fused_kernels
 

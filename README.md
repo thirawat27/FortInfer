@@ -67,33 +67,93 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
 - **C API:** `fortinfer_create`, `fortinfer_generate` and `fortinfer_destroy`
   (`bind(C)`).
 
+## Install
+
+Prebuilt binaries are attached to each [GitHub release](https://github.com/thirawat27/FortInfer/releases):
+
+| Platform | Asset | Notes |
+|---|---|---|
+| Windows x64 | `fortinfer-setup-x86_64.exe` | installer; adds FortInfer to `PATH` (per user, or system-wide as admin) |
+| Windows x64 | `fortinfer-windows-x86_64.zip` | static `fortinfer.exe`, no installer |
+| Linux x86_64 | `fortinfer-linux-x86_64.tar.gz` | glibc ≥ 2.36; GPU via `libcuda.so.1` when the NVIDIA driver is installed |
+| macOS arm64 | `fortinfer-macos-arm64.tar.gz` | CPU only (macOS has no CUDA) |
+
+Release binaries target a portable CPU baseline (x86-64-v3 = AVX2/FMA, Apple M1).
+Build from source with `-march=native` for the last few percent.
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/thirawat27/FortInfer/main/install.sh | sh
+# or, from a checkout or an unpacked tarball:
+./install.sh                       # -> ~/.local/bin/fortinfer
+./install.sh --prefix /usr/local   # system-wide (sudo if needed)
+./install.sh --source              # build with make, then install
+./install.sh --uninstall
+```
+
 ## Build
 
-Requirements: **gfortran ≥ 14** (use `-std=f2018` with older versions).
+Requirements: **gfortran ≥ 15** (`do concurrent` locality specifiers need it) and
+nothing else. OpenMP comes with gfortran. The GPU kernels are already embedded as
+PTX in `src/fortinfer_cuda_ptx.f90`, so the CUDA Toolkit is optional.
 
-Windows (PowerShell):
+Windows (PowerShell, MinGW/MSYS2 gfortran):
 
 ```powershell
-./build.ps1            # release: build/release/fortinfer.exe
-./build.ps1 -Test      # release + unit tests (GPU tests run when a GPU is present)
-./build.ps1 -Debug     # -O0 -g -fcheck=all
-./build.ps1 -Ptx       # rebuild the GPU kernels after editing gpu/kernels.cu
+./build.ps1                  # release: build/release/fortinfer.exe (static)
+./build.ps1 -Test            # release + unit tests (GPU tests run when a GPU is present)
+./build.ps1 -Debug           # -O0 -g -fcheck=all
+./build.ps1 -Arch x86-64-v3  # portable binary instead of -march=native
+./build.ps1 -OutDir build/x  # other output folder (e.g. while fortinfer.exe is running)
+./build.ps1 -Ptx             # rebuild the GPU kernels after editing gpu/kernels.cu
 ```
+
+Linux / macOS (make):
+
+```sh
+make                     # build/linux/release/fortinfer (build/darwin/... on macOS)
+make test                # + unit tests
+make MODE=debug test     # -O0 -g -fcheck=all
+make ARCH=x86-64-v3      # portable; ARCH= for the compiler default
+make FC=gfortran-15      # when plain gfortran is older
+make ptx                 # optional: regenerate the PTX (needs nvcc)
+make install PREFIX=$HOME/.local
+```
+
+Debian/Ubuntu ship gfortran 14 or older in their stable releases; get 15 from the
+`gcc:15` Docker image, Homebrew (`brew install gcc`), conda-forge or your distro's
+testing repository.
+
+CMake (any platform, 3.20+):
+
+```sh
+cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release   # -DFORTINFER_ARCH=native|x86-64-v3|...
+cmake --build build/cmake -j
+ctest --test-dir build/cmake --output-on-failure
+# -DFORTINFER_PTX=ON regenerates the PTX with nvcc; -DFORTINFER_STATIC_RUNTIME=OFF links shared runtimes
+```
+
+On Linux and macOS the binary bundles libgfortran/libgomp but links libc
+dynamically: a fully static glibc binary cannot `dlopen` the NVIDIA driver.
+Windows builds are fully static.
 
 With fpm (not required):
 
 ```
-fpm build --profile release --compiler gfortran \
-  --flag "-std=f2023 -O3 -march=native -ffast-math -funroll-loops -fopenmp -static -D_WIN32" \
-  --link-flag "-lshell32"
+fpm build --profile release --compiler gfortran   --flag "-std=f2023 -O3 -march=native -ffast-math -funroll-loops -fopenmp -static -D_WIN32"   --link-flag "-lshell32"
 ```
 
-On Linux, drop `-D_WIN32` and `-lshell32`. The GPU backend then uses `dlopen`, so
-link with `-ldl` if your glibc is older.
+On Linux/macOS drop `-static -D_WIN32` and `-lshell32`.
 
-**GPU:** you only need an NVIDIA driver to run. The PTX is already embedded in
-`src/fortinfer_cuda_ptx.f90`. CUDA Toolkit and MSVC are needed only to rebuild
-the kernels (`build.ps1 -Ptx`).
+**GPU:** you only need an NVIDIA driver to run (`nvcuda.dll` on Windows,
+`libcuda.so.1` on Linux). Without one, FortInfer reports it and stays on the
+CPU. CUDA Toolkit (and MSVC on Windows) is needed only to rebuild the kernels.
+
+**CI:** `.github/workflows/ci.yml` builds and runs the unit tests on Windows
+(MSYS2 UCRT64), Linux (`gcc:15` container, make + CMake) and macOS (Homebrew).
+Pushing a `v*` tag also packages the binaries, builds the Inno Setup installer
+(`installer/fortinfer.iss`) and publishes a GitHub Release with `SHA256SUMS.txt`.
 
 ## Usage
 
@@ -229,13 +289,18 @@ src/fortinfer_sampler.f90    temperature, top-k, top-p
 src/fortinfer_cuda.F90       CUDA driver API backend (runtime-loaded)
 src/fortinfer_cuda_ptx.f90   GENERATED: embedded PTX
 src/fortinfer_capi.f90       engine + C API
-src/fortinfer_os.F90         UTF-8 command line on Windows
+src/fortinfer_os.F90         UTF-8 command line / console input on Windows
 gpu/kernels.cu               CUDA kernels (compiled to PTX)
 tools/embed_ptx.f90          PTX -> Fortran module
 test/test_math.f90           unit tests (CPU kernels; GPU vs CPU when available)
 docs/ARCHITECTURE.md         design, measurements, known limitations
 docs/BENCHMARKS.md           comparison with llama.cpp, every quant type
 tools/bench.ps1              CPU/GPU benchmark + output check over GGUF files
+build.ps1                    Windows build (gfortran direct)
+Makefile, CMakeLists.txt     Linux / macOS / any-platform build
+install.sh                   Linux / macOS installer
+installer/fortinfer.iss      Windows installer (Inno Setup)
+.github/workflows/ci.yml     CI: build + tests on 3 OSes, releases on v* tags
 ```
 
 ## Limitations
