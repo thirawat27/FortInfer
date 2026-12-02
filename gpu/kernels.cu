@@ -240,9 +240,86 @@ extern "C" __global__ void fi_matvec_q8_0(const u8* W, long long row_bytes, int 
     if (lane == 0) y[row] = acc;
 }
 
+// F16 mat-vec: one warp per row, 8 halves (one 16-byte load) per lane per step.
+// Needs n_in % 8 == 0 (row starts 16-byte aligned).
+extern "C" __global__ void fi_matvec_f16(const u8* W, long long row_bytes, int n_in, int n_out,
+                                         const float* x, float* y) {
+    int row  = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= n_out) return;
+    const u8* r = W + (long long)row * row_bytes;
+    float acc = 0.0f;
+    for (int i = 8 * lane; i < n_in; i += 256) {
+        uint4 h = *reinterpret_cast<const uint4*>(r + 2 * i);
+        float4 xa = *reinterpret_cast<const float4*>(x + i);
+        float4 xb = *reinterpret_cast<const float4*>(x + i + 4);
+        acc += h2f(h.x & 0xFFFFu) * xa.x + h2f(h.x >> 16) * xa.y + h2f(h.y & 0xFFFFu) * xa.z + h2f(h.y >> 16) * xa.w
+             + h2f(h.z & 0xFFFFu) * xb.x + h2f(h.z >> 16) * xb.y + h2f(h.w & 0xFFFFu) * xb.z + h2f(h.w >> 16) * xb.w;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// Q2_K (84 B: scales[16], qs[64], d, dmin) and Q3_K (110 B: hmask[32], qs[64],
+// scales[12], d) mat-vec: one warp per row, one super-block per step.  Lane L
+// takes qs bytes 2L, 2L+1 (half n = L/16, part p, offset l): with the 4 bit
+// planes j these are weights n*128 + 32j + 16p + l (+1), sub-block n*8 + 2j + p.
+template <bool THREE>
+__device__ __forceinline__ void matvec_q23k(const u8* W, long long row_bytes, int n_in, int n_out,
+                                            const float* x, float* y) {
+    const int BB = THREE ? 110 : 84, QS = THREE ? 32 : 16;
+    int row  = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= n_out) return;
+    const u8* r = W + (long long)row * row_bytes;
+    int n = lane >> 4, m = (2 * lane) & 31, p = m >> 4, l = m & 15;
+    float acc = 0.0f;
+    for (int b = 0; b < n_in / 256; ++b) {
+        const u8* blk = r + (long long)b * BB;
+        unsigned q = rd16(blk + QS + 2 * lane);
+        unsigned hm = THREE ? rd16(blk + m) : 0u;
+        const float* xp = x + b * 256 + n * 128 + 16 * p + l;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xv = *reinterpret_cast<const float2*>(xp + 32 * j);
+            int q0 = (q >> (2 * j)) & 3, q1 = (q >> (8 + 2 * j)) & 3;
+            int is = n * 8 + 2 * j + p;
+            if (THREE) {
+                const u8* s = blk + 96;
+                int sc = (is < 8 ? (s[is] & 15) : (s[is - 8] >> 4)) | (((s[8 + (is & 3)] >> (2 * (is >> 2))) & 3) << 4);
+                int bit = n * 4 + j;
+                q0 -= ((hm >> bit) & 1) ? 0 : 4;
+                q1 -= ((hm >> (8 + bit)) & 1) ? 0 : 4;
+                acc += h2f(rd16(blk + 108)) * (float)(sc - 32) * ((float)q0 * xv.x + (float)q1 * xv.y);
+            } else {
+                int sc = blk[is];
+                acc += h2f(rd16(blk + 80)) * (float)(sc & 15) * ((float)q0 * xv.x + (float)q1 * xv.y)
+                     - h2f(rd16(blk + 82)) * (float)(sc >> 4) * (xv.x + xv.y);
+            }
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+extern "C" __global__ void fi_matvec_q2k(const u8* W, long long row_bytes, int n_in, int n_out,
+                                         const float* x, float* y) {
+    matvec_q23k<false>(W, row_bytes, n_in, n_out, x, y);
+}
+extern "C" __global__ void fi_matvec_q3k(const u8* W, long long row_bytes, int n_in, int n_out,
+                                         const float* x, float* y) {
+    matvec_q23k<true>(W, row_bytes, n_in, n_out, x, y);
+}
+
+// 4 bits of a Q5_0/Q5_1 qh word -> the fifth bit (0x10) of 4 packed bytes
+__device__ __forceinline__ unsigned qh_bits4(unsigned x) {
+    x &= 0xFu;
+    return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25);
+}
+
 // Mat-vec for the 32-weight block types Q4_0 (40), Q4_1 (41), Q5_0 (50), Q5_1 (51):
-// one warp per row, 8 lanes per block; lane o = l%8 reads qs bytes 2o, 2o+1 =
-// weights 2o, 2o+1 (low nibbles) and 2o+16, 2o+17 (high nibbles).
+// one warp per row, 4 lanes per block (8 blocks per warp step); lane o = l%4 reads
+// qs bytes 4o..4o+3 with one 32-bit load = weights 4o..4o+3 (low nibbles) and
+// 16+4o..16+4o+3 (high nibbles), and x with two float4 loads.
 template <int KIND>
 __device__ __forceinline__ void matvec_q32(const u8* W, long long row_bytes, int n_in, int n_out,
                                            const float* x, float* y) {
@@ -252,28 +329,30 @@ __device__ __forceinline__ void matvec_q32(const u8* W, long long row_bytes, int
     int lane = threadIdx.x & 31;
     if (row >= n_out) return;
     const u8* r = W + (long long)row * row_bytes;
-    int nb = n_in / 32, o = lane & 7;
+    int nb = n_in / 32, o = lane & 3;
     float acc = 0.0f;
-    for (int b = lane >> 3; b < nb; b += 4) {
+    for (int b = lane >> 2; b < nb; b += 8) {
         const u8* bp = r + (long long)b * BB;
-        unsigned q = rd16(bp + OQS + 2 * o);
-        int w0 = q & 15, w1 = (q >> 8) & 15, w2 = (q >> 4) & 15, w3 = (q >> 12) & 15;
+        unsigned q = ld32_u16(bp + OQS + 4 * o);
+        unsigned lo = q & 0x0F0F0F0Fu, hi = (q >> 4) & 0x0F0F0F0Fu;
         if (KIND == 50 || KIND == 51) {
             unsigned qh = ld32_u16(bp + OQH);
-            w0 |= ((qh >> (2 * o)) & 1) << 4;      w1 |= ((qh >> (2 * o + 1)) & 1) << 4;
-            w2 |= ((qh >> (2 * o + 16)) & 1) << 4; w3 |= ((qh >> (2 * o + 17)) & 1) << 4;
+            lo |= qh_bits4(qh >> (4 * o));
+            hi |= qh_bits4(qh >> (16 + 4 * o));
         }
-        float2 xa = *reinterpret_cast<const float2*>(x + b * 32 + 2 * o);
-        float2 xb = *reinterpret_cast<const float2*>(x + b * 32 + 16 + 2 * o);
+        float4 xa = *reinterpret_cast<const float4*>(x + b * 32 + 4 * o);
+        float4 xb = *reinterpret_cast<const float4*>(x + b * 32 + 16 + 4 * o);
+        float s = (float)(lo & 255) * xa.x + (float)((lo >> 8) & 255) * xa.y +
+                  (float)((lo >> 16) & 255) * xa.z + (float)(lo >> 24) * xa.w +
+                  (float)(hi & 255) * xb.x + (float)((hi >> 8) & 255) * xb.y +
+                  (float)((hi >> 16) & 255) * xb.z + (float)(hi >> 24) * xb.w;
         float d = h2f(rd16(bp));
         if (KIND == 40 || KIND == 50) {
-            const int off = KIND == 40 ? 8 : 16;
-            acc += d * ((float)(w0 - off) * xa.x + (float)(w1 - off) * xa.y +
-                        (float)(w2 - off) * xb.x + (float)(w3 - off) * xb.y);
+            const float off = KIND == 40 ? 8.0f : 16.0f;
+            acc += d * (s - off * (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w));
         } else {
             float m = h2f(rd16(bp + 2));
-            acc += d * ((float)w0 * xa.x + (float)w1 * xa.y + (float)w2 * xb.x + (float)w3 * xb.y)
-                 + m * (xa.x + xa.y + xb.x + xb.y);
+            acc += d * s + m * (xa.x + xa.y + xa.z + xa.w + xb.x + xb.y + xb.z + xb.w);
         }
     }
     acc = warp_sum(acc);
@@ -790,11 +869,6 @@ __device__ __forceinline__ void mma_s8_16816(int& c0, int& c1, int& c2, int& c3,
 #endif
 }
 
-// 4 bits of a Q5_0/Q5_1 qh word -> the fifth bit (0x10) of 4 packed bytes
-__device__ __forceinline__ unsigned qh_bits4(unsigned x) {
-    x &= 0xFu;
-    return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25);
-}
 
 // KIND: 4 = Q4_K, 5 = Q5_K, 6 = Q6_K, 8 = Q8_0, 40 = Q4_0, 41 = Q4_1, 50 = Q5_0, 51 = Q5_1
 template <int KIND>
@@ -1111,16 +1185,16 @@ extern "C" __global__ void fi_store_h(const float* src, unsigned short* dst, int
 #define ATT_GMAX 8
 template <typename T>
 __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
-                          int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb) {
+                          int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk) {
     __shared__ float qs[ATT_GMAX][256];
     __shared__ float sc[ATT_GMAX][ATT_CHUNK];
     __shared__ float red[256];
     __shared__ float mxs[ATT_GMAX], sums[ATT_GMAX];
     int c = blockIdx.x, h0 = blockIdx.y * gb, k = blockIdx.z;
     int n_pos = n_pos0 + k;
-    int t0 = c * ATT_CHUNK;
+    int t0 = c * chunk;                             // chunk <= ATT_CHUNK (decode uses smaller)
     if (t0 >= n_pos) return;                        // beyond this token's causal window
-    int nt = min(ATT_CHUNK, n_pos - t0);
+    int nt = min(chunk, n_pos - t0);
     int g = h0 / (nh / nkv);
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
     float scale = rsqrtf((float)hd);
@@ -1184,13 +1258,13 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
     }
 }
 extern "C" __global__ void fi_attn_part(const float* q, const float* kc, const float* vc, float* part,
-                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb) {
-    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb);
+                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk) {
+    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk);
 }
 extern "C" __global__ void fi_attn_part_h(const float* q, const unsigned short* kc, const unsigned short* vc,
                                           float* part, int hd, int nh, int nkv, int n_pos0, int nchunk_max,
-                                          int gb) {
-    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb);
+                                          int gb, int chunk) {
+    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk);
 }
 
 // Prefill variant of fi_attn_part: a block takes R query rows = TQ tokens x gb
@@ -1473,12 +1547,12 @@ extern "C" __global__ void fi_fa_tc128(const float* q, const unsigned short* kc,
     fa_tc<128>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok);
 }
 
-// Merge the chunks of fi_attn_part.  Launch: grid (nh, ntok), block hd.
+// Merge the chunks of fi_attn_part (chunk positions each).  Launch: grid (nh, ntok), block hd.
 extern "C" __global__ void fi_attn_combine(const float* part, float* out, int hd, int nh, int n_pos0,
-                                           int nchunk_max) {
+                                           int nchunk_max, int chunk) {
     int h = blockIdx.x, k = blockIdx.y, d = threadIdx.x;
     if (d >= hd) return;
-    int nc = (n_pos0 + k + ATT_CHUNK - 1) / ATT_CHUNK;
+    int nc = (n_pos0 + k + chunk - 1) / chunk;
     const float* P = part + ((long long)k * nh + h) * nchunk_max * (hd + 2);
     float M = -3.402823e38f;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, P[c * (hd + 2)]);

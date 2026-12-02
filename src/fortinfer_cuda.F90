@@ -150,6 +150,48 @@ module fortinfer_cuda
       import :: c_int
       integer(c_int) :: r
     end function
+    ! ---- streams and graphs (optional: decode falls back to direct launches)
+    function i_cuStreamCreate(stream, flags) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), intent(out) :: stream
+      integer(c_int), value :: flags
+      integer(c_int) :: r
+    end function
+    function i_cuStreamBeginCapture(stream, mode) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: stream
+      integer(c_int), value :: mode
+      integer(c_int) :: r
+    end function
+    function i_cuStreamEndCapture(stream, graph) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: stream
+      type(c_ptr), intent(out) :: graph
+      integer(c_int) :: r
+    end function
+    function i_cuGraphInstantiateWithFlags(exec, graph, flags) bind(C) result(r)
+      import :: c_int, c_ptr, c_long_long
+      type(c_ptr), intent(out) :: exec
+      type(c_ptr), value :: graph
+      integer(c_long_long), value :: flags
+      integer(c_int) :: r
+    end function
+    function i_cuGraphExecUpdate(exec, graph, info) bind(C) result(r)
+      import :: c_int, c_ptr, c_int64_t
+      type(c_ptr), value :: exec, graph
+      integer(c_int64_t), intent(out) :: info(4)      !< CUgraphExecUpdateResultInfo (24 bytes)
+      integer(c_int) :: r
+    end function
+    function i_cuGraphLaunch(exec, stream) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: exec, stream
+      integer(c_int) :: r
+    end function
+    function i_cuGraphDestroy(graph) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: graph
+      integer(c_int) :: r
+    end function
   end interface
 
   procedure(i_cuInit),              pointer :: cuInit              => null()
@@ -168,6 +210,14 @@ module fortinfer_cuda
   procedure(i_cuMemGetInfo),        pointer :: cuMemGetInfo        => null()
   procedure(i_cuLaunchKernel),      pointer :: cuLaunchKernel      => null()
   procedure(i_cuCtxSynchronize),    pointer :: cuCtxSynchronize    => null()
+  procedure(i_cuStreamCreate),      pointer :: cuStreamCreate      => null()
+  procedure(i_cuStreamBeginCapture), pointer :: cuStreamBeginCapture => null()
+  procedure(i_cuStreamEndCapture),  pointer :: cuStreamEndCapture  => null()
+  procedure(i_cuGraphInstantiateWithFlags), pointer :: cuGraphInstantiateWithFlags => null()
+  procedure(i_cuGraphExecUpdate),   pointer :: cuGraphExecUpdate   => null()
+  procedure(i_cuGraphLaunch),       pointer :: cuGraphLaunch       => null()
+  procedure(i_cuGraphDestroy),      pointer :: cuGraphDestroy      => null()
+  procedure(i_cuGraphDestroy),      pointer :: cuGraphExecDestroy  => null()
 
   ! ------------------------------------------------------ process state ----
   logical     :: initialised = .false.
@@ -180,6 +230,7 @@ module fortinfer_cuda
                  k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1
   !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
   type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
+  type(c_ptr) :: k_matvec_f16 = c_null_ptr, k_matvec_q2k = c_null_ptr, k_matvec_q3k = c_null_ptr
   !> GPU KV cache in fp16 (default, like llama.cpp: half the VRAM and half the
   !> bytes read per decoded token); fp32 keeps it bit-compatible with the CPU path.
   logical :: kv_f16 = .true.
@@ -193,6 +244,12 @@ module fortinfer_cuda
   logical :: have_tc = .false., use_tc = .true.
   integer :: cc_major = 0, cc_minor = 0
   integer(c_int64_t) :: mmq_xq = 0, mmq_xd = 0
+  !> All kernels go to `stream` (a blocking stream, so the synchronous memcpys on
+  !> the legacy stream still order with it).  Decode captures one token's
+  !> kernels into a CUDA graph and updates the instantiated graph in place
+  !> (cuGraphExecUpdate): one cuGraphLaunch instead of ~570 cuLaunchKernel.
+  type(c_ptr) :: stream = c_null_ptr, graph_exec = c_null_ptr
+  logical :: have_graphs = .false., use_graphs = .true.
   character(len=:), allocatable, target :: ptx_image
   character(len=:), allocatable :: device_name
 
@@ -231,7 +288,7 @@ module fortinfer_cuda
 
   public :: gpu_init, gpu_device_name, gpu_offload, gpu_layer_forward, gpu_output, gpu_free, gpu_kv_shift, gpu_alloc
   public :: gpu_upload_vec, gpu_download_vec, gpu_upload_mat, gpu_column, gpu_set_mmq, gpu_set_tc, gpu_has_tc, gpu_matmul_host
-  public :: gpu_set_kv_f16, gpu_attention_host
+  public :: gpu_set_kv_f16, gpu_attention_host, gpu_decode, gpu_set_graphs
 
 contains
 
@@ -270,6 +327,12 @@ contains
       device_name = device_name // name(i)
     end do
     r = cuCtxCreate(ctx, 0_c_int, dev);       if (fail(r, 'cuCtxCreate', msg)) return
+    ! blocking stream (flags 0): synchronous legacy-stream copies still wait for it
+    if (have_graphs) then
+      if (cuStreamCreate(stream, 0_c_int) /= cuda_success) then
+        stream = c_null_ptr; have_graphs = .false.
+      end if
+    end if
     ! compute capability (attributes 75 / 76): sm_80+ gets the image with tensor-core kernels
     if (cuDeviceGetAttribute(cc_major, 75_c_int, dev) /= 0) cc_major = 0
     if (cuDeviceGetAttribute(cc_minor, 76_c_int, dev) /= 0) cc_minor = 0
@@ -300,6 +363,9 @@ contains
     if (.not. get_fn('fi_matvec_q4_1', k_mv32(ggml_q4_1), msg)) return
     if (.not. get_fn('fi_matvec_q5_0', k_mv32(ggml_q5_0), msg)) return
     if (.not. get_fn('fi_matvec_q5_1', k_mv32(ggml_q5_1), msg)) return
+    if (.not. get_fn('fi_matvec_f16', k_matvec_f16, msg)) return
+    if (.not. get_fn('fi_matvec_q2k', k_matvec_q2k, msg)) return
+    if (.not. get_fn('fi_matvec_q3k', k_matvec_q3k, msg)) return
     if (.not. get_fn('fi_add_bias', k_add_bias, msg)) return
     if (.not. get_fn('fi_rmsnorm', k_rmsnorm, msg)) return
     if (.not. get_fn('fi_rmsnorm_heads', k_rmsnorm_heads, msg)) return
@@ -359,6 +425,19 @@ contains
     f = sym('cuLaunchKernel');        if (.not. c_associated(f)) return; call c_f_procpointer(f, cuLaunchKernel)
     f = sym('cuCtxSynchronize');      if (.not. c_associated(f)) return; call c_f_procpointer(f, cuCtxSynchronize)
     bind_all = .true.
+    ! optional (CUDA 12 driver): stream capture + graph update for decode
+    have_graphs = .false.
+    f = sym('cuStreamCreate');              if (.not. c_associated(f)) return; call c_f_procpointer(f, cuStreamCreate)
+    f = sym('cuStreamBeginCapture_v2');     if (.not. c_associated(f)) return
+    call c_f_procpointer(f, cuStreamBeginCapture)
+    f = sym('cuStreamEndCapture');          if (.not. c_associated(f)) return; call c_f_procpointer(f, cuStreamEndCapture)
+    f = sym('cuGraphInstantiateWithFlags'); if (.not. c_associated(f)) return
+    call c_f_procpointer(f, cuGraphInstantiateWithFlags)
+    f = sym('cuGraphExecUpdate_v2');        if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphExecUpdate)
+    f = sym('cuGraphLaunch');               if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphLaunch)
+    f = sym('cuGraphDestroy');              if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphDestroy)
+    f = sym('cuGraphExecDestroy');          if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphExecDestroy)
+    have_graphs = .true.
   contains
     type(c_funptr) function sym(name)
       character(len=*), intent(in) :: name
@@ -543,7 +622,8 @@ contains
     g%hb2     = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
     g%q       = dalloc(g, 4_i64 * nb * q_dim)
     g%att_out = dalloc(g, 4_i64 * nb * q_dim)
-    g%att     = dalloc(g, 4_i64 * nb * att_floats)
+    ! decode splits into chunks of down to att_chunk / 8 positions: >= 8 token slots
+    g%att     = dalloc(g, 4_i64 * max(nb, 8) * att_floats)
     g%rope_cs = dalloc(g, 4_i64 * nb * cfg%n_rot)
     if (kv_f16) then
       g%kst   = dalloc(g, 4_i64 * nb * kv_dim)
@@ -623,6 +703,12 @@ contains
     kv_f16 = on
   end subroutine gpu_set_kv_f16
 
+  !> CUDA graphs for decode (default on when the driver has them).
+  subroutine gpu_set_graphs(on)
+    logical, intent(in) :: on
+    use_graphs = on
+  end subroutine gpu_set_graphs
+
   subroutine gpu_set_tc(on)
     logical, intent(in) :: on
     use_tc = on
@@ -652,7 +738,7 @@ contains
     integer,     intent(in) :: grid, block
     type(c_ptr), intent(in) :: params(:)
     call check(cuLaunchKernel(fn, int(grid, c_int), 1_c_int, 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
-                              0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+                              0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
   end subroutine launch
 
   !> Y(:, 1:n) = W X(:, 1:n).  A single token uses the mat-vec kernels
@@ -734,6 +820,20 @@ contains
     case (ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1)
       call launch(k_mv32(m%gtype), (m%n_out + 7) / 8, 256, &
                   [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q2_k)
+      call launch(k_matvec_q2k, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q3_k)
+      call launch(k_matvec_q3k, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_f16)
+      if (mod(m%n_in, 8) == 0) then
+        call launch(k_matvec_f16, (m%n_out + 7) / 8, 256, &
+                    [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+      else
+        call launch(k_matvec, (m%n_out + 7) / 8, 256, &
+                    [c_loc(a_w), c_loc(a_rb), c_loc(a_t), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+      end if
     case default
       call launch(k_matvec, (m%n_out + 7) / 8, 256, &
                   [c_loc(a_w), c_loc(a_rb), c_loc(a_t), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
@@ -745,7 +845,7 @@ contains
     integer,     intent(in) :: gx, gy, block
     type(c_ptr), intent(in) :: params(:)
     call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
-                              0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+                              0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
   end subroutine launch2
 
   subroutine launch3(fn, gx, gy, gz, block, params)
@@ -753,7 +853,7 @@ contains
     integer,     intent(in) :: gx, gy, gz, block
     type(c_ptr), intent(in) :: params(:)
     call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), int(gz, c_int), int(block, c_int), 1_c_int, &
-                              1_c_int, 0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+                              1_c_int, 0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
   end subroutine launch3
 
   !> RMSNorm of n token columns of length dim.
@@ -874,10 +974,10 @@ contains
     integer, intent(in) :: hd, nh, nkv, n_pos0, max_seq, ntok
     logical, intent(in) :: f16             !< KV cache in fp16
     integer(c_int64_t), target :: a_q, a_k, a_v, a_a, a_o
-    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc, a_gb, a_nt
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc, a_gb, a_nt, a_ch
     integer :: gq, tq
     a_q = q; a_k = kc; a_v = vc; a_a = att; a_o = o
-    a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_nc = att_nchunk(max_seq)
+    a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_nc = att_nchunk(max_seq); a_ch = att_chunk
     ! query heads per block: the largest divisor of the GQA ratio <= att_gmax
     gq = nh / nkv
     a_gb = min(gq, att_gmax)
@@ -885,9 +985,15 @@ contains
       a_gb = a_gb - 1
     end do
     if (ntok == 1) then                    ! decode: one query row per head
-      call launch3(merge(k_attn_part_h, k_attn_part, f16), att_nchunk(n_pos0), nh / a_gb, 1, 256, &
+      ! Short contexts: halve the chunk (down to 32 positions) until there are
+      ! at least 64 blocks, otherwise only nh / gb blocks run (8 for Qwen3-0.6B).
+      do while (a_ch > 32 .and. ((n_pos0 + a_ch - 1) / a_ch) * (nh / a_gb) < 64)
+        a_ch = a_ch / 2
+      end do
+      a_nc = (max_seq + a_ch - 1) / a_ch   ! token 0's partials only: fits (see gpu_offload)
+      call launch3(merge(k_attn_part_h, k_attn_part, f16), (n_pos0 + a_ch - 1) / a_ch, nh / a_gb, 1, 256, &
                    [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
-                    c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb)])
+                    c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_ch)])
     else if (f16 .and. have_tc .and. use_tc .and. (hd == 64 .or. hd == 128)) then
       ! prefill on tensor cores: 64 query rows (64/gb tokens x gb heads) per block
       a_nt = ntok
@@ -905,7 +1011,7 @@ contains
                     c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_nt)])
     end if
     call launch2(k_attn_combine, nh, ntok, hd, &
-                 [c_loc(a_a), c_loc(a_o), c_loc(a_hd), c_loc(a_nh), c_loc(a_np), c_loc(a_nc)])
+                 [c_loc(a_a), c_loc(a_o), c_loc(a_hd), c_loc(a_nh), c_loc(a_np), c_loc(a_nc), c_loc(a_ch)])
   end subroutine g_attention
 
   !> Test helper: causal attention of ntok query tokens q(hd, nh, ntok) at
@@ -924,7 +1030,7 @@ contains
     nkv = size(k, 2); npos = size(k, 3)
     dq = upload_vec(g, reshape(q, [size(q)]))
     do_ = dalloc(g, 4_i64 * size(o))
-    da = dalloc(g, 4_i64 * ntok * nh * att_nchunk(npos) * (hd + 2))
+    da = dalloc(g, 4_i64 * max(ntok, 8) * nh * att_nchunk(npos) * (hd + 2))
     if (f16) then
       dk = dalloc(g, 2_i64 * size(k)); dv = dalloc(g, 2_i64 * size(v))
       tmp = upload_vec(g, reshape(k, [size(k)])); call g_store_h(tmp, dk, size(k))
@@ -1031,6 +1137,45 @@ contains
     end do
     call check(cuCtxSynchronize(), 'cuCtxSynchronize')
   end subroutine gpu_kv_shift
+
+  !> One decode step on a fully offloaded tail: layers first_layer..L plus the
+  !> output head for the token at pos, logits copied to the host.  g%x must
+  !> already hold the residual stream.  With graphs, the ~20 kernels per layer
+  !> are captured and replayed as one graph; re-capturing every token keeps the
+  !> per-token arguments (pos, attention chunks) current, and cuGraphExecUpdate
+  !> patches the instantiated graph instead of rebuilding it.
+  subroutine gpu_decode(cfg, g, pos, logits)
+    type(model_config_t), intent(in) :: cfg
+    type(gpu_model_t),    intent(in) :: g
+    integer,  intent(in)    :: pos
+    real(sp), intent(inout) :: logits(:)
+    type(c_ptr) :: graph
+    integer(c_int64_t) :: info(4)
+    integer :: l
+    logical :: capture
+
+    capture = have_graphs .and. use_graphs
+    if (capture) call check(cuStreamBeginCapture(stream, 2_c_int), 'cuStreamBeginCapture')   ! relaxed
+    do l = g%first_layer, cfg%n_layers
+      call gpu_layer_forward(cfg, g, l, pos, 1)
+    end do
+    call g_rmsnorm(g%xb, g%x, g%output_norm, cfg%dim, cfg%norm_eps, 1)
+    call g_matmul(g%output, g%xb, g%logits, 1)
+    if (capture) then
+      call check(cuStreamEndCapture(stream, graph), 'cuStreamEndCapture')
+      if (c_associated(graph_exec)) then
+        if (cuGraphExecUpdate(graph_exec, graph, info) /= cuda_success) then
+          call check(cuGraphExecDestroy(graph_exec), 'cuGraphExecDestroy')
+          graph_exec = c_null_ptr
+        end if
+      end if
+      if (.not. c_associated(graph_exec)) &
+        call check(cuGraphInstantiateWithFlags(graph_exec, graph, 0_c_long_long), 'cuGraphInstantiate')
+      call check(cuGraphLaunch(graph_exec, stream), 'cuGraphLaunch')
+      call check(cuGraphDestroy(graph), 'cuGraphDestroy')
+    end if
+    call gpu_download_vec(logits, g%logits)
+  end subroutine gpu_decode
 
   !> Final norm + output projection for token column k; logits copied to host.
   subroutine gpu_output(cfg, g, logits, k)

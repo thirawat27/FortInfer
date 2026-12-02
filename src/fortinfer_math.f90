@@ -19,9 +19,13 @@ module fortinfer_math
   public :: matmul_w, matmul_f32_rows, matmul_q_rows
   public :: matvec, matvec_f32, matvec_q, matvec_q8_0, matvec_q4_k, matvec_q6_k
   public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu
-  public :: rope_apply, attention_gqa, argmax
+  public :: rope_apply, attention_gqa, attention_gqa_heads, argmax
+  public :: matvec_part, team_range, team_barrier
 
   integer, parameter :: qk_max = 256   !< largest GGML block (K-quants)
+
+  !> State of `team_barrier` (shared by the threads of one parallel region).
+  integer :: team_count = 0, team_gen = 0
 
 contains
 
@@ -385,7 +389,7 @@ contains
     real(sp), allocatable :: xs(:)
     integer :: k, tid, nt, chunk, j0, j1
 
-    if (any(w%gtype == [ggml_q4_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
+    if (any(w%gtype == [ggml_q4_k, ggml_q5_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
       allocate(xs(w%n_in / 32))
       do k = 1, size(xs)
         xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
@@ -404,6 +408,65 @@ contains
     !$omp end parallel
   end subroutine matvec
 
+  !> Thread `tid`'s contiguous share j0..j1 of 1..n (empty when j0 > j1).
+  pure subroutine team_range(n, tid, nt, j0, j1)
+    integer, intent(in)  :: n, tid, nt
+    integer, intent(out) :: j0, j1
+    integer :: chunk
+    chunk = (n + nt - 1) / nt
+    j0 = tid * chunk + 1
+    j1 = min(n, j0 + chunk - 1)
+  end subroutine team_range
+
+  !> Spin barrier for the threads of one persistent parallel region.  On
+  !> Windows (MinGW libgomp) an `!$omp parallel` region costs ~80 us and an
+  !> `!$omp barrier` ~95 us, which is more than a whole 1024 x 1024 mat-vec, so
+  !> decode runs one region per token and synchronises with this instead.
+  subroutine team_barrier(nt)
+    integer, intent(in) :: nt
+    integer :: gen, c, g
+    if (nt <= 1) return
+    !$omp flush
+    !$omp atomic read seq_cst
+    gen = team_gen
+    !$omp atomic capture seq_cst
+    team_count = team_count + 1
+    c = team_count
+    !$omp end atomic
+    if (c == nt) then
+      !$omp atomic write seq_cst
+      team_count = 0
+      !$omp atomic update seq_cst
+      team_gen = team_gen + 1
+    else
+      do
+        !$omp atomic read seq_cst
+        g = team_gen
+        if (g /= gen) exit
+      end do
+    end if
+    !$omp flush
+  end subroutine team_barrier
+
+  !> This thread's share of y = W x inside a parallel region (no fork/join).
+  subroutine matvec_part(w, x, y, tid, nt)
+    type(qmatrix_t), intent(in)    :: w
+    real(sp),        intent(in)    :: x(:)
+    real(sp),        intent(inout) :: y(:)
+    integer,         intent(in)    :: tid, nt
+    real(sp) :: xs(w%n_in / 32)
+    integer  :: k, j0, j1
+
+    call team_range(w%n_out, tid, nt, j0, j1)
+    if (j0 > j1) return
+    if (any(w%gtype == [ggml_q4_k, ggml_q5_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
+      do k = 1, size(xs)
+        xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
+      end do
+    end if
+    call matvec_rows(w, x, xs, j0, j1, y(j0:j1))
+  end subroutine matvec_part
+
   !> Rows j0..j1 of W x, dispatched on the GGML type.
   pure subroutine matvec_rows(w, x, xs, j0, j1, y)
     type(qmatrix_t), intent(in)  :: w
@@ -419,6 +482,8 @@ contains
       call matvec_q4_k(w%q(:, j0:j1), w%n_in, x, xs, y)
     case (ggml_q6_k)
       call matvec_q6_k(w%q(:, j0:j1), w%n_in, x, y)
+    case (ggml_q5_k)
+      call matvec_q5_k(w%q(:, j0:j1), w%n_in, x, xs, y)
     case (ggml_q4_0)
       call matvec_q4x(w%q(:, j0:j1), w%n_in, 18, 2, 8, .false., x, xs, y)
     case (ggml_q4_1)
@@ -619,6 +684,61 @@ contains
       y(j) = acc
     end do
   end subroutine matvec_q4_k
+
+  !> Q5_K: Q4_K plus a fifth bit per weight: qh(32) at bytes 17..48, quants at
+  !> 49..176; bit 2n (2n+1) of qh(l) belongs to the low (high) nibble of chunk n.
+  pure subroutine matvec_q5_k(q, n_in, x, xs, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:), xs(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, l, o, xo, nb, g
+    integer(i32) :: hh, qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3
+    real(sp)     :: acc, d, dmin, s1, s2
+
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, l, o, xo, g, qq, hh, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, acc, d, dmin, s1, s2) &
+        shared(q, x, xs, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 176
+        d    = f16_bytes(q(o + 1, j), q(o + 2, j))
+        dmin = f16_bytes(q(o + 3, j), q(o + 4, j))
+        do n = 0, 3
+          ! sub-blocks 2n and 2n+1: unpack their 6-bit scale/min
+          a0 = iand(int(q(o + 5 + 2 * n, j), i32), 255_i32)       ! sc[2n]
+          a1 = iand(int(q(o + 6 + 2 * n, j), i32), 255_i32)       ! sc[2n+1]
+          if (n < 2) then
+            a2 = iand(int(q(o + 9 + 2 * n, j), i32), 255_i32)     ! sc[2n+4]
+            a3 = iand(int(q(o + 10 + 2 * n, j), i32), 255_i32)    ! sc[2n+5]
+            sc_lo = iand(a0, 63_i32); mn_lo = iand(a2, 63_i32)
+            sc_hi = iand(a1, 63_i32); mn_hi = iand(a3, 63_i32)
+          else
+            ! j >= 4: d = (sc[j+4]&15) | ((sc[j-4]>>6)<<4); m = (sc[j+4]>>4) | ((sc[j]>>6)<<4)
+            qq = iand(int(q(o + 5 + 2 * n + 4, j), i32), 255_i32)  ! sc[2n+4]
+            sc_lo = ior(iand(qq, 15_i32), ishft(ishft(iand(int(q(o + 5 + 2 * n - 4, j), i32), 255_i32), -6), 4))
+            mn_lo = ior(ishft(qq, -4), ishft(ishft(a0, -6), 4))
+            qq = iand(int(q(o + 6 + 2 * n + 4, j), i32), 255_i32)  ! sc[2n+5]
+            sc_hi = ior(iand(qq, 15_i32), ishft(ishft(iand(int(q(o + 6 + 2 * n - 4, j), i32), 255_i32), -6), 4))
+            mn_hi = ior(ishft(qq, -4), ishft(ishft(a1, -6), 4))
+          end if
+          xo = b * 256 + n * 64
+          g  = b * 8 + 2 * n + 1
+          s1 = 0.0_sp; s2 = 0.0_sp
+          do l = 1, 32
+            qq = iand(int(q(o + 48 + n * 32 + l, j), i32), 255_i32)
+            hh = iand(int(q(o + 16 + l, j), i32), 255_i32)
+            s1 = s1 + (real(iand(qq, 15_i32), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n))) * x(xo + l)
+            s2 = s2 + (real(ishft(qq, -4), sp) + merge(16.0_sp, 0.0_sp, btest(hh, 2 * n + 1))) * x(xo + 32 + l)
+          end do
+          acc = acc + d * (real(sc_lo, sp) * s1 + real(sc_hi, sp) * s2) &
+                    - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q5_k
 
   !> Q6_K: 256-element super-blocks, 4+2 bit quants, 16 int8 sub-scales.
   pure subroutine matvec_q6_k(q, n_in, x, y)
@@ -846,12 +966,22 @@ contains
     real(sp), intent(in)    :: kc(head_dim, n_kv_heads, max_seq), vc(head_dim, n_kv_heads, max_seq)
     real(sp), intent(inout) :: att(max_seq, n_heads)
     real(sp), intent(out)   :: o(head_dim, n_heads)
+    call attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, 1, n_heads, att, o)
+  end subroutine attention_gqa
+
+  !> attention_gqa for query heads h0..h1 only (one thread's share).
+  pure subroutine attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, h0, h1, att, o)
+    integer,  intent(in)    :: head_dim, n_heads, n_kv_heads, max_seq, n_pos, h0, h1
+    real(sp), intent(in)    :: q(head_dim, n_heads)
+    real(sp), intent(in)    :: kc(head_dim, n_kv_heads, max_seq), vc(head_dim, n_kv_heads, max_seq)
+    real(sp), intent(inout) :: att(max_seq, n_heads)
+    real(sp), intent(inout) :: o(head_dim, n_heads)
     integer  :: h, g, t, kv_mul
     real(sp) :: scale, mx, ssum
 
     kv_mul = n_heads / n_kv_heads
     scale  = 1.0_sp / sqrt(real(head_dim, sp))
-    do concurrent (h = 1:n_heads) default(none) local(g, t, mx, ssum) &
+    do concurrent (h = h0:h1) default(none) local(g, t, mx, ssum) &
         shared(q, kc, vc, att, o, kv_mul, scale, n_pos)
       g = (h - 1) / kv_mul + 1
       do t = 1, n_pos
@@ -866,7 +996,7 @@ contains
         o(:, h) = o(:, h) + att(t, h) * vc(:, g, t)
       end do
     end do
-  end subroutine attention_gqa
+  end subroutine attention_gqa_heads
 
   !> 1-based index of the largest element.
   pure integer function argmax(x)

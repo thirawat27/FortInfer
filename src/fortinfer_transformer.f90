@@ -8,9 +8,9 @@
 module fortinfer_transformer
   use fortinfer_types
   use fortinfer_math
-  use omp_lib, only: omp_get_wtime   ! PROFTMP
   use fortinfer_cuda, only: gpu_model_t, gpu_layer_forward, gpu_output, gpu_upload_vec, gpu_download_vec, &
-                            gpu_upload_mat, gpu_column, gpu_kv_shift
+                            gpu_upload_mat, gpu_column, gpu_kv_shift, gpu_decode
+  !$ use omp_lib, only: omp_get_thread_num, omp_get_num_threads, omp_get_max_threads
   implicit none
   private
 
@@ -73,61 +73,84 @@ contains
     integer,               intent(in)    :: token, pos
     logical,               intent(in)    :: want_logits
     type(gpu_model_t), intent(in), optional :: gpu
-    integer :: l, hd, nh, nkv, n_cpu
+    integer :: l, hd, nh, nkv, n_cpu, tid, nt, j0, j1, n_team
     logical :: use_gpu
-    real(8), save :: tp(5) = 0; integer, save :: ncall = 0; real(8) :: t0, t1   ! PROFTMP
 
     hd = cfg%head_dim; nh = cfg%n_heads; nkv = cfg%n_kv_heads
     use_gpu = .false.
     if (present(gpu)) use_gpu = gpu%active
     n_cpu = cfg%n_layers
     if (use_gpu) n_cpu = gpu%first_layer - 1
-    t0 = omp_get_wtime()   ! PROFTMP
     call embed_token(w%token_embd, token, s%x)
-    t1 = omp_get_wtime(); tp(1) = tp(1) + t1 - t0; t0 = t1   ! PROFTMP
 
+    ! One parallel region for all CPU layers: each thread computes its share of
+    ! every mat-vec and of the attention heads, and the threads meet at
+    ! team_barrier (a spin barrier) instead of forking a region per mat-vec.
+    ! Small serial steps (norms, RoPE, residuals) run on thread 0.  The team uses
+    ! 3/4 of the OpenMP threads: with every SMT sibling busy-waiting in the
+    ! barrier, decode was ~30 % slower (Ryzen 8845HS: 16 threads 44, 12 threads
+    ! 62 tok/s on Qwen3-0.6B Q8_0).
+    tid = 0; nt = 1; n_team = 1
+    !$ n_team = max(1, (3 * omp_get_max_threads()) / 4)
+    !$omp parallel default(shared) private(l, tid, nt, j0, j1) num_threads(n_team)
+    !$ tid = omp_get_thread_num(); nt = omp_get_num_threads()
     do l = 1, n_cpu
       associate (lw => w%layers(l))
         ! ---- attention block
-        call rmsnorm(s%xb, s%x, lw%attn_norm, cfg%norm_eps)
-        call matvec(lw%wq, s%xb, s%q)
-        call matvec(lw%wk, s%xb, s%k)
-        call matvec(lw%wv, s%xb, s%v)
-        if (cfg%has_qkv_bias) then
-          s%q = s%q + lw%bq
-          s%k = s%k + lw%bk
-          s%v = s%v + lw%bv
+        if (tid == 0) call rmsnorm(s%xb, s%x, lw%attn_norm, cfg%norm_eps)
+        call team_barrier(nt)
+        call matvec_part(lw%wq, s%xb, s%q, tid, nt)
+        call matvec_part(lw%wk, s%xb, s%k, tid, nt)
+        call matvec_part(lw%wv, s%xb, s%v, tid, nt)
+        call team_barrier(nt)
+        if (tid == 0) then
+          if (cfg%has_qkv_bias) then
+            s%q = s%q + lw%bq
+            s%k = s%k + lw%bk
+            s%v = s%v + lw%bv
+          end if
+          if (cfg%has_qk_norm) then
+            call rmsnorm_heads(s%q, lw%q_norm, hd, nh,  cfg%norm_eps)
+            call rmsnorm_heads(s%k, lw%k_norm, hd, nkv, cfg%norm_eps)
+          end if
+          call rope_apply(s%q, hd, nh,  cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+          call rope_apply(s%k, hd, nkv, cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+          s%key_cache  (:, :, pos + 1, l) = reshape(s%k, [hd, nkv])
+          s%value_cache(:, :, pos + 1, l) = reshape(s%v, [hd, nkv])
         end if
-        if (cfg%has_qk_norm) then
-          call rmsnorm_heads(s%q, lw%q_norm, hd, nh,  cfg%norm_eps)
-          call rmsnorm_heads(s%k, lw%k_norm, hd, nkv, cfg%norm_eps)
-        end if
-        call rope_apply(s%q, hd, nh,  cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
-        call rope_apply(s%k, hd, nkv, cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
-
-        s%key_cache  (:, :, pos + 1, l) = reshape(s%k, [hd, nkv])
-        s%value_cache(:, :, pos + 1, l) = reshape(s%v, [hd, nkv])
-
-        t1 = omp_get_wtime(); tp(2) = tp(2) + t1 - t0; t0 = t1   ! PROFTMP
-        call attention_gqa(s%q, s%key_cache(:, :, :, l), s%value_cache(:, :, :, l), &
-                           hd, nh, nkv, cfg%max_seq, pos + 1, s%att, s%att_out)
-        t1 = omp_get_wtime(); tp(3) = tp(3) + t1 - t0; t0 = t1   ! PROFTMP
-        call matvec(lw%wo, s%att_out, s%xb2)
-        s%x = s%x + s%xb2
+        call team_barrier(nt)
+        call team_range(nh, tid, nt, j0, j1)
+        if (j0 <= j1) call attention_gqa_heads(s%q, s%key_cache(:, :, :, l), s%value_cache(:, :, :, l), &
+                                               hd, nh, nkv, cfg%max_seq, pos + 1, j0, j1, s%att, s%att_out)
+        call team_barrier(nt)
+        call matvec_part(lw%wo, s%att_out, s%xb2, tid, nt)
+        call team_barrier(nt)
 
         ! ---- SwiGLU feed-forward block
-        call rmsnorm(s%xb, s%x, lw%ffn_norm, cfg%norm_eps)
-        call matvec(lw%w_gate, s%xb, s%hb)
-        call matvec(lw%w_up,   s%xb, s%hb2)
-        call swiglu(s%hb, s%hb2)
-        call matvec(lw%w_down, s%hb, s%xb2)
-        s%x = s%x + s%xb2
+        if (tid == 0) then
+          s%x = s%x + s%xb2
+          call rmsnorm(s%xb, s%x, lw%ffn_norm, cfg%norm_eps)
+        end if
+        call team_barrier(nt)
+        call matvec_part(lw%w_gate, s%xb, s%hb, tid, nt)
+        call matvec_part(lw%w_up,   s%xb, s%hb2, tid, nt)
+        ! gate and up have the same rows per thread, so SwiGLU needs no barrier
+        call team_range(size(s%hb), tid, nt, j0, j1)
+        if (j0 <= j1) call swiglu(s%hb(j0:j1), s%hb2(j0:j1))
+        call team_barrier(nt)
+        call matvec_part(lw%w_down, s%hb, s%xb2, tid, nt)
+        call team_barrier(nt)
+        if (tid == 0) s%x = s%x + s%xb2
       end associate
-      t1 = omp_get_wtime(); tp(2) = tp(2) + t1 - t0; t0 = t1   ! PROFTMP
     end do
+    !$omp end parallel
 
     if (use_gpu) then
       call gpu_upload_vec(gpu%x, s%x)
+      if (gpu%output_on_gpu .and. want_logits) then
+        call gpu_decode(cfg, gpu, pos, s%logits)    ! CUDA graph when available
+        return
+      end if
       do l = gpu%first_layer, cfg%n_layers
         call gpu_layer_forward(cfg, gpu, l, pos, 1)
       end do
@@ -146,9 +169,6 @@ contains
         call matvec(w%output, s%xb, s%logits)
       end if
     end if
-    t1 = omp_get_wtime(); tp(4) = tp(4) + t1 - t0; ncall = ncall + 1   ! PROFTMP
-    if (mod(ncall, 64) == 0) write(0, '(a,4f9.2)') 'PROF ms/tok embd layers attn head:', tp(1:4) / 64 * 1d3   ! PROFTMP
-    if (mod(ncall, 64) == 0) tp = 0   ! PROFTMP
   end subroutine forward
 
   !> Prefill: run tokens(1:n) at positions pos0 .. pos0+n-1 (0-based) through
