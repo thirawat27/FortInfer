@@ -18,7 +18,7 @@ module fortinfer_math
   public :: dequant_block, dequant_row, qrow_dot
   public :: matmul_w, matmul_f32_rows, matmul_q_rows
   public :: matvec, matvec_f32, matvec_q, matvec_q8_0, matvec_q4_k, matvec_q6_k
-  public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu
+  public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu, geglu
   public :: rope_apply, attention_gqa, attention_gqa_heads, argmax
   public :: matvec_part, team_range, team_barrier
 
@@ -1013,6 +1013,13 @@ contains
     g = silu(g) * u
   end subroutine swiglu
 
+  !> GEGLU gate (Gemma): g <- gelu(g) * u, tanh approximation as ggml_gelu
+  elemental subroutine geglu(g, u)
+    real(sp), intent(inout) :: g
+    real(sp), intent(in)    :: u
+    g = 0.5_sp * g * (1.0_sp + tanh(0.7978845608028654_sp * g * (1.0_sp + 0.044715_sp * g * g))) * u
+  end subroutine geglu
+
   ! ------------------------------------------------------------- RoPE -------
 
   !> Rotate the first n_rot dims of every head of v(head_dim, n_heads) for
@@ -1052,41 +1059,55 @@ contains
   !> Causal grouped-query attention for one query position.
   !>   q(head_dim, n_heads), kc/vc(head_dim, n_kv_heads, max_seq) for one layer,
   !>   n_pos = number of cached positions (including the current one).
+  !>   win > 0: sliding window, only the last win positions are visible;
+  !>   cap > 0: scores -> cap * tanh(scores / cap) (Gemma 2).
   !> Query head h reads KV head (h-1)/(n_heads/n_kv_heads)+1.  Heads run in
   !> parallel; each owns column h of `att` and `o`, so there is no sharing.
-  pure subroutine attention_gqa(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, att, o)
+  pure subroutine attention_gqa(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, att, o, win, cap)
     integer,  intent(in)    :: head_dim, n_heads, n_kv_heads, max_seq, n_pos
+    integer,  intent(in), optional :: win
+    real(sp), intent(in), optional :: cap
     real(sp), intent(in)    :: q(head_dim, n_heads)
     real(sp), intent(in)    :: kc(head_dim, n_kv_heads, max_seq), vc(head_dim, n_kv_heads, max_seq)
     real(sp), intent(inout) :: att(max_seq, n_heads)
     real(sp), intent(out)   :: o(head_dim, n_heads)
-    call attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, 1, n_heads, att, o)
+    call attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, 1, n_heads, att, o, win, cap)
   end subroutine attention_gqa
 
   !> attention_gqa for query heads h0..h1 only (one thread's share).
-  pure subroutine attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, h0, h1, att, o)
+  pure subroutine attention_gqa_heads(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, h0, h1, att, o, &
+                                     win, cap)
     integer,  intent(in)    :: head_dim, n_heads, n_kv_heads, max_seq, n_pos, h0, h1
+    integer,  intent(in), optional :: win
+    real(sp), intent(in), optional :: cap
     real(sp), intent(in)    :: q(head_dim, n_heads)
     real(sp), intent(in)    :: kc(head_dim, n_kv_heads, max_seq), vc(head_dim, n_kv_heads, max_seq)
     real(sp), intent(inout) :: att(max_seq, n_heads)
     real(sp), intent(inout) :: o(head_dim, n_heads)
-    integer  :: h, g, t, kv_mul
-    real(sp) :: scale, mx, ssum
+    integer  :: h, g, t, kv_mul, t0
+    real(sp) :: scale, mx, ssum, c
 
     kv_mul = n_heads / n_kv_heads
     scale  = 1.0_sp / sqrt(real(head_dim, sp))
+    t0 = 1
+    if (present(win)) then
+      if (win > 0) t0 = max(1, n_pos - win + 1)
+    end if
+    c = 0.0_sp
+    if (present(cap)) c = cap
     do concurrent (h = h0:h1) default(none) local(g, t, mx, ssum) &
-        shared(q, kc, vc, att, o, kv_mul, scale, n_pos)
+        shared(q, kc, vc, att, o, kv_mul, scale, n_pos, t0, c)
       g = (h - 1) / kv_mul + 1
-      do t = 1, n_pos
+      do t = t0, n_pos
         att(t, h) = sum(q(:, h) * kc(:, g, t)) * scale
       end do
-      mx = maxval(att(1:n_pos, h))
-      att(1:n_pos, h) = exp(att(1:n_pos, h) - mx)
-      ssum = sum(att(1:n_pos, h))
-      att(1:n_pos, h) = att(1:n_pos, h) / ssum
+      if (c > 0.0_sp) att(t0:n_pos, h) = c * tanh(att(t0:n_pos, h) / c)
+      mx = maxval(att(t0:n_pos, h))
+      att(t0:n_pos, h) = exp(att(t0:n_pos, h) - mx)
+      ssum = sum(att(t0:n_pos, h))
+      att(t0:n_pos, h) = att(t0:n_pos, h) / ssum
       o(:, h) = 0.0_sp
-      do t = 1, n_pos
+      do t = t0, n_pos
         o(:, h) = o(:, h) + att(t, h) * vc(:, g, t)
       end do
     end do

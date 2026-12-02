@@ -54,6 +54,15 @@ module fortinfer_types
     logical  :: has_qkv_bias    = .false.
     logical  :: has_qk_norm     = .false.
     logical  :: tied_embeddings = .false.
+    ! ---- Gemma family (gemma, gemma2, gemma3)
+    logical  :: ffn_gelu      = .false.  !< GEGLU feed-forward (gelu(gate) * up) instead of SwiGLU
+    logical  :: has_post_norm = .false.  !< RMSNorm on the attention and FFN outputs before the residual add
+    real(sp) :: embd_scale    = 1.0_sp   !< token embeddings are multiplied by this (Gemma: sqrt(dim))
+    integer  :: swa_window    = 0        !< sliding-window attention size in positions (0 = none)
+    integer  :: swa_pattern   = 0        !< layer l (1-based) is sliding-window when mod(l-1, p) < p-1
+    real(sp) :: rope_theta_swa = 0.0_sp  !< RoPE base of sliding-window layers, no rope_freqs (0 = rope_theta)
+    real(sp) :: attn_softcap  = 0.0_sp   !< scores -> c tanh(scores / c) (Gemma 2; 0 = off)
+    real(sp) :: final_softcap = 0.0_sp   !< same for the logits
   end type model_config_t
 
   !> A (possibly quantized) weight matrix of logical shape (n_in, n_out).
@@ -72,6 +81,7 @@ module fortinfer_types
     type(qmatrix_t) :: wq, wk, wv, wo
     real(sp), allocatable :: bq(:), bk(:), bv(:)          !< optional QKV bias (qwen2)
     real(sp), allocatable :: q_norm(:), k_norm(:)         !< optional per-head norm (qwen3)
+    real(sp), allocatable :: post_attn_norm(:), post_ffn_norm(:)  !< optional (gemma2/3)
     type(qmatrix_t) :: w_gate, w_up, w_down
   end type layer_weights_t
 
@@ -105,9 +115,29 @@ module fortinfer_types
     real(sp), allocatable :: k(:,:), v(:,:)                !< (kv_dim, n_max)
   end type batch_state_t
 
-  public :: alloc_run_state, alloc_batch_state
+  public :: alloc_run_state, alloc_batch_state, layer_window, layer_local_rope
 
 contains
+
+  !> Sliding-window size of layer l (1-based), 0 for full attention.
+  pure integer function layer_window(cfg, l)
+    type(model_config_t), intent(in) :: cfg
+    integer, intent(in) :: l
+    layer_window = 0
+    if (cfg%swa_window <= 0) return
+    if (cfg%swa_pattern <= 1) then
+      layer_window = cfg%swa_window
+    else if (mod(l - 1, cfg%swa_pattern) < cfg%swa_pattern - 1) then
+      layer_window = cfg%swa_window
+    end if
+  end function layer_window
+
+  !> Layer l uses its own RoPE base (cfg%rope_theta_swa, without rope_freqs).
+  pure logical function layer_local_rope(cfg, l)
+    type(model_config_t), intent(in) :: cfg
+    integer, intent(in) :: l
+    layer_local_rope = cfg%rope_theta_swa > 0.0_sp .and. layer_window(cfg, l) > 0
+  end function layer_local_rope
 
   !> Allocate activation buffers and a host KV cache for the first
   !> n_cache_layers layers (default: all; GPU-offloaded layers keep theirs in VRAM).

@@ -238,12 +238,14 @@ contains
   !> GPU attention kernels against CPU attention_gqa: decode (1 token) and
   !> prefill chunks crossing the 256-position chunk boundary, fp32 and fp16
   !> cache, tiled FP32 and tensor-core (mma f16) prefill, head_dim 64 and 128,
-  !> GQA ratio 4.
+  !> GQA ratio 4; head_dim 256 (Gemma 3, no tensor-core kernel); with and
+  !> without a sliding window of 100 positions plus a soft-cap (Gemma 2/3).
   subroutine test_gpu_attention()
     integer, parameter :: nh = 8, nkv = 2, pos0 = 300
-    integer, parameter :: hds(2) = [64, 128], ntoks(3) = [1, 37, 64]
+    integer, parameter :: hds(3) = [64, 128, 256], ntoks(3) = [1, 37, 64]
     real(sp), allocatable :: q(:,:,:), k(:,:,:), v(:,:,:), o(:,:,:), ref(:,:,:), att(:,:)
-    integer :: ih, it, t, hd, ntok, npos, mode
+    integer :: ih, it, t, hd, ntok, npos, mode, iv, win
+    real(sp) :: cap
     logical :: ok
     character(len=:), allocatable :: msg
     character(len=64) :: name
@@ -251,7 +253,9 @@ contains
 
     call gpu_init(ok, msg)
     if (.not. ok) return
-    do ih = 1, 2
+    do iv = 1, 2
+    win = merge(0, 100, iv == 1); cap = merge(0.0_sp, 20.0_sp, iv == 1)
+    do ih = 1, 3
       hd = hds(ih)
       do it = 1, 3
         ntok = ntoks(it); npos = pos0 + ntok
@@ -260,21 +264,23 @@ contains
         call random_number(q); call random_number(k); call random_number(v)
         q = 4 * q - 2; k = 2 * k - 1; v = 2 * v - 1       ! peaked enough softmax
         do t = 1, ntok
-          call attention_gqa(q(:, :, t), k, v, hd, nh, nkv, npos, pos0 + t, att, ref(:, :, t))
+          call attention_gqa(q(:, :, t), k, v, hd, nh, nkv, npos, pos0 + t, att, ref(:, :, t), win, cap)
         end do
         do mode = 1, 3                       ! 1 fp32, 2 fp16 FP32-cores, 3 fp16 tensor cores
-          if (mode == 3 .and. (.not. gpu_has_tc() .or. ntok == 1)) cycle
+          if (mode == 3 .and. (.not. gpu_has_tc() .or. ntok == 1 .or. hd == 256)) cycle
           call gpu_set_tc(mode == 3)
-          call gpu_attention_host(q, k, v, pos0, mode >= 2, o)
+          call gpu_attention_host(q, k, v, pos0, mode >= 2, o, win, cap)
           err = maxval(abs(o - ref))
           tol = merge(1e-4_sp, 4e-3_sp, mode == 1)
           write (name, '(a,i0,a,i0,a,a)') 'attention hd ', hd, ' ntok ', ntok, ' ', &
-            trim(merge('fp32 kv    ', 'fp16 kv    ', mode == 1)) // merge(' mma', '    ', mode == 3)
+            trim(merge('fp32 kv    ', 'fp16 kv    ', mode == 1)) // merge(' mma', '    ', mode == 3) // &
+            merge('            ', ' window+cap ', iv == 1)
           call check(trim(name), err < tol)
           if (err >= tol) print '(a,es10.3)', '        max err ', err
         end do
         deallocate(q, k, v, o, ref, att)
       end do
+    end do
     end do
     call gpu_set_tc(.true.)
   end subroutine test_gpu_attention
@@ -428,6 +434,11 @@ contains
     call swiglu(g, u)
     call check('swiglu', close_to(g(1), 2 * 0.7310586_sp, 1e-5_sp) .and. &
                          close_to(g(2), 3 * (-0.2689414_sp), 1e-5_sp))
+    ! gelu (tanh form): gelu(1) = 0.8411920, gelu(-1) = -0.1588080
+    g = [1.0_sp, -1.0_sp]; u = [2.0_sp, 3.0_sp]
+    call geglu(g, u)
+    call check('geglu', close_to(g(1), 2 * 0.8411920_sp, 1e-5_sp) .and. &
+                        close_to(g(2), 3 * (-0.1588080_sp), 1e-5_sp))
   end subroutine test_silu
 
   subroutine test_rope()
@@ -493,6 +504,18 @@ contains
     call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o)
     call check('attention uniform -> mean(V)', &
       maxval(abs(o(:, 1) - sum(vc(:, 1, :), dim=2) / 3.0_sp)) < 1e-5_sp)
+    ! sliding window of 2 at 3 positions == plain attention over positions 2..3
+    window: block
+      real(sp) :: o2(hd, nh), att2(ms, nh)
+      call random_number(kc)
+      call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o, win=2)
+      call attention_gqa(q, kc(:, :, 2:3), vc(:, :, 2:3), hd, nh, nkv, 2, 2, att2, o2)
+      call check('attention sliding window', maxval(abs(o - o2)) < 1e-6_sp)
+      ! a soft-cap far above the scores changes (almost) nothing
+      call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o2, cap=1.0e4_sp)
+      call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o)
+      call check('attention soft-cap', maxval(abs(o - o2)) < 1e-5_sp)
+    end block window
   end subroutine test_attention
 
   subroutine test_sort()

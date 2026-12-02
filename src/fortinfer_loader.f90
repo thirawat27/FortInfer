@@ -560,8 +560,12 @@ contains
       cfg%rope_type = rope_norm
     case ('qwen2', 'qwen3')
       cfg%rope_type = rope_neox
+    case ('gemma', 'gemma2', 'gemma3')
+      cfg%rope_type = rope_neox
+      cfg%ffn_gelu  = .true.
     case default
-      call fail(g, 'unsupported architecture "' // a // '" (supported: llama, qwen2, qwen3)')
+      call fail(g, 'unsupported architecture "' // a // &
+                '" (supported: llama, qwen2, qwen3, gemma, gemma2, gemma3)')
       return
     end select
 
@@ -583,6 +587,28 @@ contains
     end if
     cfg%head_dim = int(gguf_get_int(g, a // '.attention.key_length', cfg%dim / cfg%n_heads))
     cfg%n_rot    = int(gguf_get_int(g, a // '.rope.dimension_count', cfg%head_dim))
+    ! Gemma (llama.cpp's graphs): embeddings * sqrt(dim); the converter already
+    ! stores the RMSNorm weights as (1 + w).  Gemma 2: every other layer has a
+    ! sliding window, scores and logits are soft-capped.  Gemma 3: 5 of every 6
+    ! layers have a sliding window, with RoPE base 10000 there.
+    if (a(1:min(5, len(a))) == 'gemma') then
+      cfg%embd_scale = sqrt(real(cfg%dim, sp))
+      if (a /= 'gemma') cfg%swa_window = int(gguf_get_int(g, a // '.attention.sliding_window', 0))
+      if (a == 'gemma2') then
+        cfg%swa_pattern   = 2
+        cfg%attn_softcap  = real(gguf_get_real(g, a // '.attn_logit_softcapping', 50.0_dp), sp)
+        cfg%final_softcap = real(gguf_get_real(g, a // '.final_logit_softcapping', 30.0_dp), sp)
+      else if (a == 'gemma3') then
+        cfg%swa_pattern    = 6
+        cfg%rope_theta_swa = real(gguf_get_real(g, a // '.rope.freq_base_swa', 10000.0_dp), sp)
+      end if
+      ! optional override (as llama.cpp); a per-layer array form is not supported
+      if (cfg%swa_window > 0 .and. gguf_array_len(g, a // '.attention.sliding_window_pattern') > 0) then
+        call fail(g, 'per-layer sliding_window_pattern arrays are not supported')
+        return
+      end if
+      cfg%swa_pattern = int(gguf_get_int(g, a // '.attention.sliding_window_pattern', cfg%swa_pattern))
+    end if
     if (mod(cfg%n_heads, cfg%n_kv_heads) /= 0) then
       call fail(g, 'n_heads must be a multiple of n_kv_heads')
       return
@@ -600,6 +626,7 @@ contains
     cfg%has_qkv_bias    = gguf_has_tensor(g, 'blk.0.attn_q.bias')
     cfg%has_qk_norm     = gguf_has_tensor(g, 'blk.0.attn_q_norm.weight')
     cfg%tied_embeddings = .not. gguf_has_tensor(g, 'output.weight')
+    cfg%has_post_norm   = gguf_has_tensor(g, 'blk.0.post_attention_norm.weight')
 
     q_dim  = cfg%n_heads * cfg%head_dim
     kv_dim = cfg%n_kv_heads * cfg%head_dim
@@ -645,6 +672,10 @@ contains
           call load_vector(g, p // 'attn_k_norm.weight', cfg%head_dim, lw%k_norm)
         end if
         call load_vector (g, p // 'ffn_norm.weight', cfg%dim, lw%ffn_norm)
+        if (cfg%has_post_norm) then
+          call load_vector(g, p // 'post_attention_norm.weight', cfg%dim, lw%post_attn_norm)
+          call load_vector(g, p // 'post_ffw_norm.weight',       cfg%dim, lw%post_ffn_norm)
+        end if
         call load_qmatrix(g, p // 'ffn_gate.weight', cfg%dim, cfg%hidden_dim, lw%w_gate)
         call load_qmatrix(g, p // 'ffn_up.weight',   cfg%dim, cfg%hidden_dim, lw%w_up)
         call load_qmatrix(g, p // 'ffn_down.weight', cfg%hidden_dim, cfg%dim, lw%w_down)

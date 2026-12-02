@@ -1,10 +1,14 @@
-!> Llama / Qwen2 / Qwen3 decoder forward pass: `forward` for one token
+!> Llama / Qwen2 / Qwen3 / Gemma decoder forward pass: `forward` for one token
 !> (generation) and `forward_batch` for a chunk of prompt tokens (prefill).
 !>   x = embed(token)
 !>   per layer:  x += Wo * GQA(RoPE(norm_qk(Wq h + bq)), RoPE(norm_qk(Wk h + bk)), Wv h + bv),
 !>               h = RMSNorm(x)
 !>               x += Wdown * (silu(Wgate h') * (Wup h')),  h' = RMSNorm(x)
 !>   logits = Wout * RMSNorm(x)
+!> Gemma: x = embed * sqrt(dim), GEGLU instead of SwiGLU; Gemma 2/3 also
+!> RMSNorm each block output before the residual add (post norms), use
+!> sliding-window attention on most layers (Gemma 3: with their own RoPE base)
+!> and Gemma 2 soft-caps attention scores and logits.
 module fortinfer_transformer
   use fortinfer_types
   use fortinfer_math
@@ -17,6 +21,27 @@ module fortinfer_transformer
   public :: forward, forward_batch, embed_token, kv_shift
 
 contains
+
+  !> RoPE of nheads head vectors v for layer l at position pos: local
+  !> (sliding-window) layers of Gemma 3 use their own base and no rope_freqs.
+  subroutine rope_layer(cfg, w, l, v, nheads, pos)
+    type(model_config_t),  intent(in)    :: cfg
+    type(model_weights_t), intent(in)    :: w
+    integer,  intent(in)    :: l, nheads, pos
+    real(sp), intent(inout) :: v(cfg%head_dim * nheads)
+    if (layer_local_rope(cfg, l)) then
+      call rope_apply(v, cfg%head_dim, nheads, cfg%n_rot, pos, cfg%rope_theta_swa, cfg%rope_type)
+    else
+      call rope_apply(v, cfg%head_dim, nheads, cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+    end if
+  end subroutine rope_layer
+
+  !> Gemma 2 final logit soft-capping (no-op otherwise).
+  subroutine softcap_logits(cfg, logits)
+    type(model_config_t), intent(in)    :: cfg
+    real(sp),             intent(inout) :: logits(:)
+    if (cfg%final_softcap > 0.0_sp) logits = cfg%final_softcap * tanh(logits / cfg%final_softcap)
+  end subroutine softcap_logits
 
   !> Context shift (like llama.cpp): forget cache positions n_keep .. n_keep+d-1
   !> (0-based) of a cache holding n_past positions.  Later entries move down by d
@@ -41,8 +66,7 @@ contains
           s%key_cache  (:, :, a:b, l) = s%key_cache  (:, :, a + d:b + d, l)
           s%value_cache(:, :, a:b, l) = s%value_cache(:, :, a + d:b + d, l)
           do p = a, b
-            call rope_apply(s%key_cache(:, :, p, l), cfg%head_dim, cfg%n_kv_heads, cfg%n_rot, -d, &
-                            cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+            call rope_layer(cfg, w, l, s%key_cache(:, :, p, l), cfg%n_kv_heads, -d)
           end do
         end if
       end do
@@ -82,6 +106,7 @@ contains
     n_cpu = cfg%n_layers
     if (use_gpu) n_cpu = gpu%first_layer - 1
     call embed_token(w%token_embd, token, s%x)
+    if (cfg%embd_scale /= 1.0_sp) s%x = s%x * cfg%embd_scale
 
     ! One parallel region for all CPU layers: each thread computes its share of
     ! every mat-vec and of the attention heads, and the threads meet at
@@ -113,22 +138,28 @@ contains
             call rmsnorm_heads(s%q, lw%q_norm, hd, nh,  cfg%norm_eps)
             call rmsnorm_heads(s%k, lw%k_norm, hd, nkv, cfg%norm_eps)
           end if
-          call rope_apply(s%q, hd, nh,  cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
-          call rope_apply(s%k, hd, nkv, cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+          call rope_layer(cfg, w, l, s%q, nh,  pos)
+          call rope_layer(cfg, w, l, s%k, nkv, pos)
           s%key_cache  (:, :, pos + 1, l) = reshape(s%k, [hd, nkv])
           s%value_cache(:, :, pos + 1, l) = reshape(s%v, [hd, nkv])
         end if
         call team_barrier(nt)
         call team_range(nh, tid, nt, j0, j1)
         if (j0 <= j1) call attention_gqa_heads(s%q, s%key_cache(:, :, :, l), s%value_cache(:, :, :, l), &
-                                               hd, nh, nkv, cfg%max_seq, pos + 1, j0, j1, s%att, s%att_out)
+                                               hd, nh, nkv, cfg%max_seq, pos + 1, j0, j1, s%att, s%att_out, &
+                                               layer_window(cfg, l), cfg%attn_softcap)
         call team_barrier(nt)
         call matvec_part(lw%wo, s%att_out, s%xb2, tid, nt)
         call team_barrier(nt)
 
-        ! ---- SwiGLU feed-forward block
+        ! ---- SwiGLU / GEGLU feed-forward block
         if (tid == 0) then
-          s%x = s%x + s%xb2
+          if (cfg%has_post_norm) then
+            call rmsnorm(s%xb, s%xb2, lw%post_attn_norm, cfg%norm_eps)
+            s%x = s%x + s%xb
+          else
+            s%x = s%x + s%xb2
+          end if
           call rmsnorm(s%xb, s%x, lw%ffn_norm, cfg%norm_eps)
         end if
         call team_barrier(nt)
@@ -136,11 +167,24 @@ contains
         call matvec_part(lw%w_up,   s%xb, s%hb2, tid, nt)
         ! gate and up have the same rows per thread, so SwiGLU needs no barrier
         call team_range(size(s%hb), tid, nt, j0, j1)
-        if (j0 <= j1) call swiglu(s%hb(j0:j1), s%hb2(j0:j1))
+        if (j0 <= j1) then
+          if (cfg%ffn_gelu) then
+            call geglu(s%hb(j0:j1), s%hb2(j0:j1))
+          else
+            call swiglu(s%hb(j0:j1), s%hb2(j0:j1))
+          end if
+        end if
         call team_barrier(nt)
         call matvec_part(lw%w_down, s%hb, s%xb2, tid, nt)
         call team_barrier(nt)
-        if (tid == 0) s%x = s%x + s%xb2
+        if (tid == 0) then
+          if (cfg%has_post_norm) then
+            call rmsnorm(s%xb, s%xb2, lw%post_ffn_norm, cfg%norm_eps)
+            s%x = s%x + s%xb
+          else
+            s%x = s%x + s%xb2
+          end if
+        end if
       end associate
     end do
     !$omp end parallel
@@ -149,13 +193,17 @@ contains
       call gpu_upload_vec(gpu%x, s%x)
       if (gpu%output_on_gpu .and. want_logits) then
         call gpu_decode(cfg, gpu, pos, s%logits)    ! CUDA graph when available
+        call softcap_logits(cfg, s%logits)
         return
       end if
       do l = gpu%first_layer, cfg%n_layers
         call gpu_layer_forward(cfg, gpu, l, pos, 1)
       end do
       if (gpu%output_on_gpu) then
-        if (want_logits) call gpu_output(cfg, gpu, s%logits, 1)
+        if (want_logits) then
+          call gpu_output(cfg, gpu, s%logits, 1)
+          call softcap_logits(cfg, s%logits)
+        end if
         return
       end if
       call gpu_download_vec(s%x, gpu%x)
@@ -168,6 +216,7 @@ contains
       else
         call matvec(w%output, s%xb, s%logits)
       end if
+      call softcap_logits(cfg, s%logits)
     end if
   end subroutine forward
 
@@ -198,6 +247,7 @@ contains
     do t = 1, n
       call embed_token(w%token_embd, tokens(t), b%x(:, t))
     end do
+    if (cfg%embd_scale /= 1.0_sp) b%x(:, 1:n) = b%x(:, 1:n) * cfg%embd_scale
 
     do l = 1, n_cpu
       associate (lw => w%layers(l), x => b%x(:, 1:n), xb => b%xb(:, 1:n), xb2 => b%xb2(:, 1:n))
@@ -219,8 +269,8 @@ contains
             call rmsnorm_heads(b%q(:, t), lw%q_norm, hd, nh,  cfg%norm_eps)
             call rmsnorm_heads(b%k(:, t), lw%k_norm, hd, nkv, cfg%norm_eps)
           end if
-          call rope_apply(b%q(:, t), hd, nh,  cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
-          call rope_apply(b%k(:, t), hd, nkv, cfg%n_rot, pos, cfg%rope_theta, cfg%rope_type, w%rope_freqs)
+          call rope_layer(cfg, w, l, b%q(:, t), nh,  pos)
+          call rope_layer(cfg, w, l, b%k(:, t), nkv, pos)
           s%key_cache  (:, :, pos + 1, l) = reshape(b%k(:, t), [hd, nkv])
           s%value_cache(:, :, pos + 1, l) = reshape(b%v(:, t), [hd, nkv])
         end do
@@ -231,24 +281,29 @@ contains
         !$omp do schedule(dynamic)
         do t = 1, n
           call attention_gqa(b%q(:, t), s%key_cache(:, :, :, l), s%value_cache(:, :, :, l), &
-                             hd, nh, nkv, cfg%max_seq, pos0 + t, att, b%att_out(:, t))
+                             hd, nh, nkv, cfg%max_seq, pos0 + t, att, b%att_out(:, t), &
+                             layer_window(cfg, l), cfg%attn_softcap)
         end do
         !$omp end do
         deallocate(att)
         !$omp end parallel
 
         call matmul_w(lw%wo, b%att_out(:, 1:n), xb2)
-        x = x + xb2
+        call add_residual(lw%post_attn_norm)
 
-        ! ---- SwiGLU feed-forward block
+        ! ---- SwiGLU / GEGLU feed-forward block
         do t = 1, n
           call rmsnorm(b%xb(:, t), b%x(:, t), lw%ffn_norm, cfg%norm_eps)
         end do
         call matmul_w(lw%w_gate, xb, b%hb(:, 1:n))
         call matmul_w(lw%w_up,   xb, b%hb2(:, 1:n))
-        call swiglu(b%hb(:, 1:n), b%hb2(:, 1:n))
+        if (cfg%ffn_gelu) then
+          call geglu(b%hb(:, 1:n), b%hb2(:, 1:n))
+        else
+          call swiglu(b%hb(:, 1:n), b%hb2(:, 1:n))
+        end if
         call matmul_w(lw%w_down, b%hb(:, 1:n), xb2)
-        x = x + xb2
+        call add_residual(lw%post_ffn_norm)
       end associate
     end do
 
@@ -258,7 +313,10 @@ contains
         call gpu_layer_forward(cfg, gpu, l, pos0, n)
       end do
       if (gpu%output_on_gpu) then
-        if (want_logits) call gpu_output(cfg, gpu, s%logits, n)
+        if (want_logits) then
+          call gpu_output(cfg, gpu, s%logits, n)
+          call softcap_logits(cfg, s%logits)
+        end if
         return
       end if
       call gpu_download_vec(b%x(:, n), gpu_column(gpu%x, cfg%dim, n))
@@ -271,7 +329,25 @@ contains
       else
         call matvec(w%output, s%xb, s%logits)
       end if
+      call softcap_logits(cfg, s%logits)
     end if
+
+  contains
+
+    !> x += block output b%xb2, RMSNorm-ed with pw first when the model has
+    !> post norms (pw is not referenced otherwise, so it may be unallocated)
+    subroutine add_residual(pw)
+      real(sp), allocatable, intent(in) :: pw(:)
+      integer :: k
+      if (cfg%has_post_norm) then
+        do k = 1, n
+          call rmsnorm(b%xb(:, k), b%xb2(:, k), pw, cfg%norm_eps)
+        end do
+        b%x(:, 1:n) = b%x(:, 1:n) + b%xb(:, 1:n)
+      else
+        b%x(:, 1:n) = b%x(:, 1:n) + b%xb2(:, 1:n)
+      end if
+    end subroutine add_residual
   end subroutine forward_batch
 
 end module fortinfer_transformer

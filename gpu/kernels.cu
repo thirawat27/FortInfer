@@ -1218,6 +1218,15 @@ extern "C" __global__ void fi_swiglu(float* g, const float* u, int n) {
     }
 }
 
+// g = gelu(g) * u  (tanh approximation, as ggml_gelu; Gemma's GEGLU)
+extern "C" __global__ void fi_geglu(float* g, const float* u, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float a = g[i];
+        g[i] = 0.5f * a * (1.0f + tanhf(0.7978845608028654f * a * (1.0f + 0.044715f * a * a))) * u[i];
+    }
+}
+
 // Rotary embedding of v(hd, nheads, ntok); token k sits at position pos0 + k.
 // neox != 0: pairs (i, i + n_rot/2); else (2i, 2i+1).  One thread per (pair, head, token).
 template <typename T>
@@ -1302,7 +1311,8 @@ extern "C" __global__ void fi_store_h(const float* src, unsigned short* dst, int
 #define ATT_GMAX 8
 template <typename T>
 __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
-                          int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk) {
+                          int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk,
+                          int win, float cap) {
     __shared__ float qs[ATT_GMAX][256];
     __shared__ float sc[ATT_GMAX][ATT_CHUNK];
     __shared__ float red[256];
@@ -1312,6 +1322,14 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
     int t0 = c * chunk;                             // chunk <= ATT_CHUNK (decode uses smaller)
     if (t0 >= n_pos) return;                        // beyond this token's causal window
     int nt = min(chunk, n_pos - t0);
+    int lo = win > 0 ? n_pos - win : 0;             // sliding window: first visible position
+    if (t0 + nt <= lo) {                            // chunk entirely outside the window: empty partial
+        for (int j = 0; j < gb; ++j) {
+            float* P = part + (((long long)k * nh + h0 + j) * nchunk_max + c) * (hd + 2);
+            for (int d = threadIdx.x; d < hd + 2; d += blockDim.x) P[d] = d == 0 ? -3.402823e38f : 0.0f;
+        }
+        return;
+    }
     int g = h0 / (nh / nkv);
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
     float scale = rsqrtf((float)hd);
@@ -1320,6 +1338,10 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
     __syncthreads();
 
     for (int i = warp; i < nt; i += nwarp) {
+        if (t0 + i < lo) {                          // masked by the sliding window
+            if (lane == 0) for (int j = 0; j < gb; ++j) sc[j][i] = -3.402823e38f;
+            continue;
+        }
         const T* kp = kc + ((long long)(t0 + i) * nkv + g) * hd;
         float s[ATT_GMAX];                          // fixed-bound unrolled loops keep s[] in registers
 #pragma unroll
@@ -1331,8 +1353,9 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
         }
 #pragma unroll
         for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) {
-            float r = warp_sum(s[j]);
-            if (lane == 0) sc[j][i] = r * scale;
+            float r = warp_sum(s[j]) * scale;
+            if (cap > 0.0f) r = cap * tanhf(r / cap);   // Gemma 2 attention softcap
+            if (lane == 0) sc[j][i] = r;
         }
     }
     __syncthreads();
@@ -1342,7 +1365,7 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
         mx = block_reduce(mx, 1);
         float sum = 0.0f;
         for (int i = threadIdx.x; i < nt; i += blockDim.x) {
-            float e = expf(sc[j][i] - mx);
+            float e = sc[j][i] > -3.0e38f ? expf(sc[j][i] - mx) : 0.0f;
             sc[j][i] = e;
             sum += e;
         }
@@ -1375,13 +1398,14 @@ __device__ void attn_part(const float* q, const T* kc, const T* vc, float* part,
     }
 }
 extern "C" __global__ void fi_attn_part(const float* q, const float* kc, const float* vc, float* part,
-                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk) {
-    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk);
+                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int chunk,
+                                        int win, float cap) {
+    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk, win, cap);
 }
 extern "C" __global__ void fi_attn_part_h(const float* q, const unsigned short* kc, const unsigned short* vc,
                                           float* part, int hd, int nh, int nkv, int n_pos0, int nchunk_max,
-                                          int gb, int chunk) {
-    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk);
+                                          int gb, int chunk, int win, float cap) {
+    attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk, win, cap);
 }
 
 // Prefill variant of fi_attn_part: a block takes R query rows = TQ tokens x gb
@@ -1393,7 +1417,8 @@ extern "C" __global__ void fi_attn_part_h(const float* q, const unsigned short* 
 // Launch: grid (nchunks, nh / gb, ceil(ntok / TQ)), block 256; head_dim <= 256.
 template <typename T>
 __device__ void attn_part_tile(const float* q, const T* kc, const T* vc, float* part,
-                               int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok) {
+                               int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok,
+                               int win, float cap) {
     __shared__ float qs[4096];                      // R x hd
     __shared__ float ks[2080];                      // TK x (hd + 1), padded against bank conflicts
     __shared__ float vs[2048];                      // TK x hd
@@ -1432,11 +1457,12 @@ __device__ void attn_part_tile(const float* q, const T* kc, const T* vc, float* 
         for (int e = tid; e < rows * TK; e += blockDim.x) {   // scores, causal mask
             int r = e / TK, j = e % TK, kk = k0 + r / gb;
             float s = -3.402823e38f;
-            if (j < nk && kk < ntok && ta + j < n_pos0 + kk) {
+            if (j < nk && kk < ntok && ta + j < n_pos0 + kk && (win <= 0 || ta + j >= n_pos0 + kk - win)) {
                 s = 0.0f;
                 const float* qr = qs + r * hd;
                 const float* kr = ks + j * (hd + 1);
                 for (int d = 0; d < hd; ++d) s += qr[d] * kr[d];
+                if (cap > 0.0f) s = cap * tanhf(s / cap);
             }
             ps[e] = s;
         }
@@ -1484,13 +1510,14 @@ __device__ void attn_part_tile(const float* q, const T* kc, const T* vc, float* 
 }
 extern "C" __global__ void fi_attn_part_tile(const float* q, const float* kc, const float* vc, float* part,
                                              int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb,
-                                             int ntok) {
-    attn_part_tile(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, ntok);
+                                             int ntok, int win, float cap) {
+    attn_part_tile(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
 }
 extern "C" __global__ void fi_attn_part_tile_h(const float* q, const unsigned short* kc,
                                                const unsigned short* vc, float* part, int hd, int nh, int nkv,
-                                               int n_pos0, int nchunk_max, int gb, int ntok) {
-    attn_part_tile(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, ntok);
+                                               int n_pos0, int nchunk_max, int gb, int ntok, int win,
+                                               float cap) {
+    attn_part_tile(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
 }
 
 // ---- tensor-core flash attention for prefill (fp16 KV cache, sm_80+) ----
@@ -1524,7 +1551,7 @@ __device__ __forceinline__ unsigned pack_u16(unsigned short lo, unsigned short h
 // ceil(ntok / (64 / gb))), block 128.
 template <int HD>
 __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned short* vc, float* part,
-                      int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok) {
+                      int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok, int win, float cap) {
 #if __CUDA_ARCH__ >= 800
     constexpr int LD = HD + 8;                      // padded shared row (halves): conflict-free fragments
     __shared__ __align__(16) unsigned short ks[FA_BC * LD];
@@ -1595,7 +1622,9 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int i = j >> 1, t = ta + n * 8 + tq * 2 + (j & 1);
-                if (t >= lim[i]) sc[n][j] = FA_NEG;   // causal mask (also covers t >= t_end)
+                if (cap > 0.0f) sc[n][j] = cap * tanhf(sc[n][j] / cap);
+                if (t >= lim[i] || (win > 0 && t < lim[i] - win))
+                    sc[n][j] = FA_NEG;              // causal mask (also covers t >= t_end), sliding window
                 mx[i] = fmaxf(mx[i], sc[n][j]);
             }
         float alpha[2];
@@ -1656,12 +1685,14 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
 #endif
 }
 extern "C" __global__ void fi_fa_tc64(const float* q, const unsigned short* kc, const unsigned short* vc,
-                                      float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok) {
-    fa_tc<64>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok);
+                                      float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok,
+                                      int win, float cap) {
+    fa_tc<64>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
 }
 extern "C" __global__ void fi_fa_tc128(const float* q, const unsigned short* kc, const unsigned short* vc,
-                                       float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok) {
-    fa_tc<128>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok);
+                                      float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok,
+                                      int win, float cap) {
+    fa_tc<128>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
 }
 
 // Merge the chunks of fi_attn_part (chunk positions each).  Launch: grid (nh, ntok), block hd.

@@ -216,6 +216,12 @@ contains
         c%has_qk_norm, '   tied emb: ', c%tied_embeddings
       write (error_unit, '(a,l1,a,f0.2)') 'rope_freqs : ', allocated(eng%w%rope_freqs), &
         '   rope linear scale: ', c%rope_scale
+      if (c%swa_window > 0) write (error_unit, '(a,i0,a,i0,a,f0.1)') 'swa window : ', c%swa_window, &
+        ' (pattern ', c%swa_pattern, ')   local rope theta: ', c%rope_theta_swa
+      if (c%ffn_gelu .or. c%has_post_norm .or. c%attn_softcap > 0.0_sp) &
+        write (error_unit, '(a,l1,a,l1,a,f0.1,a,f0.1,a,f0.2)') 'gemma      : geglu ', c%ffn_gelu, &
+        '   post norms ', c%has_post_norm, '   softcap ', c%attn_softcap, ' / ', c%final_softcap, &
+        '   embd scale ', c%embd_scale
       if (eng%tok%chat > 0) write (error_unit, '(a)') 'chat       : ' // trim(chat_names(eng%tok%chat))
     end associate
   end subroutine print_info
@@ -275,7 +281,7 @@ contains
   subroutine usage()
     write (error_unit, '(a)') &
       'usage: fortinfer -m model.gguf [-p prompt] [options]', &
-      '  -m, --model PATH     GGUF model (llama / qwen2 / qwen3)', &
+      '  -m, --model PATH     GGUF model (llama, qwen2/3, gemma/2/3)', &
       '  -p, --prompt TEXT    prompt text', &
       '  -f, --file PATH      read the prompt from a file', &
       '  -n, --n-predict N    max new tokens (default 128)', &

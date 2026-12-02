@@ -180,7 +180,7 @@ deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
 | 4 | Chat templates are detected by marker strings, not by executing the Jinja template. The Windows console input path (`ReadConsoleW`) was only built; the piped-stdin path was tested | Low | Try `-i` by typing Thai in a console |
 | 9 | BERT (WPM) and Gemma-4 tokenizer models are rejected | Low | Only needed with matching architectures |
 | 5 | IQ* quantization types are rejected at load | Low | Add grid tables + dequant if needed |
-| 6 | Only llama / qwen2 / qwen3 architectures | Low | Gemma/Phi need different norms/activations |
+| 6 | Architectures: llama, qwen2, qwen3, gemma, gemma2, gemma3. Only gemma3 was run end-to-end (gemma-3-270m-it); gemma and gemma2 share the code paths but no model was tested. Gemma 2/3 27B use a different attention scale (`1/sqrt(dim/n_heads)`), not implemented. Phi-3 (fused `attn_qkv`), Granite (scalar multipliers) and per-layer `sliding_window_pattern` arrays are rejected | Low | Test gemma2-2b; add Phi-3 / Granite when a model is available |
 | 7 | One CUDA context per process; a C handle is not thread-safe | Low | Documented in `fortinfer_capi` |
 | 8 | The GPU backend needs `-D_WIN32` on Windows (gfortran defines no Windows macro) | Low | Set in `build.ps1`, `CMakeLists.txt` (`if(WIN32)`) and the `fpm.toml` notes |
 
@@ -313,6 +313,38 @@ Verified: Qwen3-0.6B recalls facts from turn 1 in turn 2 (turn 2 prefills only i
 23 new tokens), CPU and GPU give identical greedy output, and the debug build
 (`-fcheck=all`) runs clean. Stdin is read as UTF-16 through `ReadConsoleW` on a
 Windows console (Thai input), and with a plain `read` when piped.
+
+## Gemma family (gemma, gemma2, gemma3)
+Same decoder as Llama/Qwen with these switches in `model_config_t`, set by the
+loader from the GGUF (following llama.cpp's graphs; the converter already
+stores RMSNorm weights as `1 + w`):
+
+| | gemma | gemma2 | gemma3 |
+|---|---|---|---|
+| Embeddings × `sqrt(dim)`, GEGLU FFN (`gelu_tanh(gate) * up`), NeoX RoPE | ✓ | ✓ | ✓ |
+| Post norms (`post_attention_norm`, `post_ffw_norm`) before each residual add | | ✓ | ✓ |
+| Sliding window (`<arch>.attention.sliding_window`), layer `l` local when `(l-1) mod p < p-1` | | p = 2 | p = 6 |
+| Local layers' RoPE base (`rope.freq_base_swa`, default 10000), no `rope_freqs` | | | ✓ |
+| Soft-cap `c·tanh(x/c)`: attention scores / logits | | 50 / 30 | |
+| q/k RMSNorm | | | ✓ |
+
+The window is a mask, not a ring buffer: the KV cache keeps every position and
+attention reads only the last `window` of them (CPU `attention_gqa(win=)`; GPU:
+`win`/`cap` arguments on the split-K decode, FP32-tile and tensor-core
+prefill kernels, which write an empty partial for chunks below the window).
+The GPU builds a second RoPE cos/sin table for the local layers.
+
+Verified 2026-12-02 on gemma-3-270m-it Q8_0 (head_dim 256, so GPU prefill
+attention uses the FP32 tiles): CPU, GPU fp16 KV and GPU fp32 KV
+(`--kv-f32 --no-mmq`) produce byte-identical greedy text on a 2652-token
+prompt (15 of 18 layers windowed at 512), and the continuation equals
+llama.cpp's (`llama-simple`, build aa75ff3). On six short prompts FortInfer
+and llama.cpp share the first tokens and then part at near-ties in one case
+in five (e.g. "woman" vs "soul"); Qwen3-0.6B Q8_0, already verified, parts from
+llama.cpp on three of the same six prompts, so this is the usual numeric
+difference (llama.cpp quantizes activations to q8 in its dot products,
+FortInfer keeps them in FP32). Unit tests compare windowed and soft-capped GPU
+attention (head_dim 64/128/256, all three kernels) with the CPU.
 
 ## Platforms, builds and distribution
 Only two files are platform-specific, both keyed on `_WIN32` (passed with
