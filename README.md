@@ -36,18 +36,28 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
   the cached keys, so the chat continues without recomputation. Plain
   generation shifts too: it keeps the prompt if it fits in a quarter of `-c`.
 - **CPU:** `pure`/`elemental` kernels with `do concurrent`. Mat-vec and mat-mul
-  rows are split across OpenMP threads, and K-quant kernels are fused
-  (dequantize and dot in one pass).
+  rows are split across OpenMP threads. Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K,
+  Q5_K and Q6_K have fused kernels (dequantize and dot in one pass); F16, BF16,
+  Q2_K and Q3_K dequantize a row, then take the dot product. Each decoded
+  token runs all CPU layers inside one OpenMP region with a spin barrier,
+  because on Windows libgomp each `!$omp parallel` costs about 80 µs and each
+  `!$omp barrier` about 95 µs.
 - **GPU (NVIDIA, `-ngl`):** works like llama.cpp. It offloads the last N layers,
   or every layer plus the output head with `-ngl -1`, and caps the layer count to
   the free VRAM.
-  - Decode uses specialised mat-vec kernels (Q8_0, Q4_K, Q5_K, Q6_K).
-  - Prefill uses int8 mat-mul in the MMQ style (Q8_0, Q4_K, Q5_K, Q6_K): tensor
-    cores (`mma.sync` m16n8k16 s8) on sm_80+ (Ampere/Ada/Hopper), `dp4a` on
-    older GPUs. Both PTX images are embedded; the right one is picked at run time.
+  - Decode uses a specialised mat-vec kernel for F16, Q4_0, Q4_1, Q5_0, Q5_1,
+    Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K (F32 and BF16 use a generic one).
+    Each token's ~570 kernel launches are captured once into a CUDA graph and replayed with
+    `cuGraphExecUpdate` + one `cuGraphLaunch` (`--no-graph` turns this off).
+  - Prefill uses int8 mat-mul in the MMQ style: tensor cores (`mma.sync`
+    m16n8k16 s8) on sm_80+ (Ampere/Ada/Hopper) for Q4_0, Q4_1, Q5_0, Q5_1,
+    Q8_0, Q4_K, Q5_K and Q6_K; `dp4a` on older GPUs for Q8_0 and the K-quants.
+    Both PTX images are embedded; the right one is picked at run time. F16,
+    BF16, Q2_K and Q3_K prefill still use the FP32 mat-mul.
   - Attention is split-K flash-decoding (chunks of 256 positions with an online
-    softmax, merged by a second kernel). GQA heads that share a KV head are
-    computed in one block.
+    softmax, merged by a second kernel; short contexts halve the chunk down to
+    32 positions so the GPU gets at least 64 blocks). GQA heads that share a KV
+    head are computed in one block.
   - Prefill attention runs on tensor cores (FlashAttention-2 style, `mma.sync`
     f16, head_dim 64/128, sm_80+). Other cases use FP32 K/V tiles.
   - The KV cache is fp16 (`--kv-f32` for fp32). RoPE cos/sin are computed once
@@ -102,6 +112,7 @@ fortinfer -m model.gguf [-p prompt] [options]
       --no-tc          no tensor cores: int8 prefill with dp4a, attention in FP32
       --no-mmq         GPU prefill in FP32 instead of int8 (tensor cores / dp4a)
       --kv-f32         fp32 GPU KV cache (default fp16: half the VRAM)
+      --no-graph       decode with direct kernel launches instead of a CUDA graph
   -s, --seed S         RNG seed
       --chat           wrap the prompt in the model's chat template
       --system TEXT    system message for --chat
@@ -132,21 +143,44 @@ The program writes the generated text to stdout, and `[backend]`, `[prompt]` and
 
 ## Performance
 
-Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB), greedy:
+Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB).
+Qwen3-0.6B in every supported quant type, 252-token prompt, 64 greedy tokens,
+compared with llama.cpp (`llama-bench -p 252 -n 64`, CUDA build) on the same
+machine. All numbers tok/s:
 
-| Model | Backend | Prompt (460 tok) | Decode |
+| Type | CPU decode | llama.cpp CPU decode | GPU prompt | llama.cpp GPU prompt | GPU decode | llama.cpp GPU decode |
+|---|---|---|---|---|---|---|
+| F16 | 33.1 | 39.0 | 645 | 11865 | 118 | 130 |
+| Q2_K | 36.6 | 119 | 624 | 13030 | 226 | 312 |
+| Q3_K_M | 38.0 | 105 | 918 | 14944 | 206 | 273 |
+| Q4_0 | 45.5 | 76.4 | 4059 | 15347 | 251 | 313 |
+| Q4_1 | 45.4 | 77.2 | 3098 | 15360 | 241 | 307 |
+| Q4_K_M | 51.7 | 78.1 | 3770 | 16060 | 211 | 285 |
+| Q5_0 | 32.1 | 68.9 | 3793 | 15550 | 222 | 280 |
+| Q5_1 | 31.7 | 42.2 | 3096 | 14584 | 219 | 277 |
+| Q5_K_M | 38.8 | 74.7 | 3552 | 15441 | 204 | 262 |
+| Q6_K | 34.6 | 72.0 | 4178 | 15078 | 187 | 249 |
+| Q8_0 | 57.4 | 44.9 | 3355 | — | 180 | — |
+
+In short: GPU decode reaches 70–90 % of llama.cpp. GPU prefill is 4–5× behind,
+and further for F16/Q2_K/Q3_K, which still use the FP32 mat-mul. CPU decode
+beats llama.cpp on Q8_0, is close on F16 and Q5_1, and trails on the rest
+(2–3× on Q2_K/Q3_K). CPU prompt speed is
+170–250 tok/s for every type. Greedy output is identical on CPU and GPU for
+every type except Q4_1 (int8 prefill rounding; `--no-mmq --kv-f32` matches).
+Laptop GPU decode varies by about ±20 % between runs (clocks/power). Details
+and the before/after numbers are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+Larger model, measured before the latest decode work (460-token prompt):
+
+| Model | Backend | Prompt | Decode |
 |---|---|---|---|
 | Typhoon 2.5 4B Q4_K_M (qwen3) | CPU | 34 tok/s | 7.7 tok/s |
 | | GPU `-ngl -1`, tensor cores | 546 tok/s | 38–46 tok/s |
 | | GPU `-ngl -1`, `--no-tc` (dp4a) | 310 tok/s | |
-| Qwen3-0.6B Q8_0 | CPU | 107 tok/s | 32 tok/s |
-| | GPU `-ngl -1`, tensor cores | 2017 tok/s | 98–126 tok/s |
-| | GPU `-ngl -1`, `--no-tc` (dp4a) | 1260 tok/s | |
 
-Decode speed varies between runs on the laptop GPU (clocks/power); prefill
-modes produce identical greedy output.
-
-Long context, Qwen3-0.6B Q8_0 on the GPU (`-ngl -1`, fp16 KV):
+Long context, Qwen3-0.6B Q8_0 on the GPU (`-ngl -1`, fp16 KV; also measured
+before the latest decode work):
 
 | Prompt | Prompt tok/s | Decode tok/s | VRAM |
 |---|---|---|---|
@@ -184,6 +218,9 @@ docs/ARCHITECTURE.md         design, measurements, known limitations
 - Supported architectures are llama, qwen2 and qwen3. Gemma, Phi, MoE and
   multimodal models are not.
 - IQ* quantization types are not supported.
+- GPU prefill for F16, BF16, Q2_K and Q3_K uses the FP32 mat-mul (4–6× slower
+  than the int8 types). On the CPU, Q2_K and Q3_K decode is 2–3× behind
+  llama.cpp.
 - RoPE YaRN / LongRoPE scaling is not implemented (linear scaling is).
 - Context shift forgets the dropped tokens; there is no summarisation.
 - Tensor-core attention needs head_dim 64 or 128 and the fp16 KV cache. Other
