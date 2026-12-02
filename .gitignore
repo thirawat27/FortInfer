@@ -1,0 +1,13 @@
+# build output
+build/
+*.exe
+*.o
+*.mod
+*.ptx
+
+# model weights (download separately; GitHub rejects files over 100 MB)
+*.gguf
+
+# profiler output
+*.nsys-rep
+*.sqlite
