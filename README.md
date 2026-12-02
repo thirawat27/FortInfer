@@ -48,7 +48,7 @@ CUDA driver-API host code that launches hand-written tensor-core kernels.
 
 | | |
 |---|---|
-| **Architectures** | `llama` (Llama 2/3/3.1, Mistral, TinyLlama, …), `qwen2` (QKV bias), `qwen3` (q/k RMSNorm, decoupled head_dim) |
+| **Architectures** | `llama` (Llama 2/3/3.1, Mistral, TinyLlama, …), `qwen2` (QKV bias), `qwen3` (q/k RMSNorm, decoupled head_dim), `gemma3` (GEGLU, sliding-window attention, per-layer RoPE base, post-norms); `gemma` and `gemma2` (attention/logit softcap) implemented but not yet tested |
 | **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K. Weights stay in GGML block form in memory |
 | **GPU** | NVIDIA via the CUDA driver API, embedded PTX (tensor-core and dp4a builds), partial or full offload (`-ngl`), fp16 KV cache, CUDA graphs |
 | **CPU** | OpenMP, fused dequantize-and-dot kernels for every quant type, a persistent thread team with a spin barrier during decode |
@@ -154,7 +154,7 @@ Reproduce:
         ┌───────────────── per layer ─────────────────┐
         │ RMSNorm → Q,K,V → (bias / q-k norm) → RoPE  │   CPU: OpenMP mat-vec / mat-mul
         │ → GQA attention over the KV cache → Wo      │   GPU: int8 / f16 tensor-core MMQ,
-        │ → RMSNorm → SwiGLU FFN → residual           │        flash attention, CUDA graph
+        │ → RMSNorm → SwiGLU / GEGLU FFN → residual   │        flash attention, CUDA graph
         └─────────────────────────────────────────────┘
                  │
                  ▼
@@ -330,8 +330,10 @@ installer/fortinfer.iss       Windows installer (Inno Setup)
 
 ## Roadmap and limitations
 
-- **Architectures:** llama, qwen2 and qwen3 today. Gemma 3 support is in
-  progress; Phi, MoE and multimodal models are not supported yet.
+- **Architectures:** llama, qwen2, qwen3 and gemma3 (tested with
+  gemma-3-270m-it). gemma and gemma2 are implemented but untested. Gemma 2/3
+  27B (different attention scale), Phi, MoE and multimodal models are not
+  supported yet.
 - **Quantization:** IQ* types are not supported.
 - **Speed:** GPU prefill is at 42–60 % of llama.cpp and CPU is at 28–81 %.
   Closing these gaps is the main focus.
