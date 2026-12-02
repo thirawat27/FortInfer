@@ -174,7 +174,9 @@ module fortinfer_cuda
   type(c_ptr) :: ctx = c_null_ptr, cu_mod = c_null_ptr
   type(c_ptr) :: k_matvec, k_matvec_q4k, k_matvec_q6k, k_matmul, k_matmul_q4k, k_matmul_q6k, &
                  k_quantize_q8, k_mmq_q4k, k_mmq_q6k, k_mmq_q5k, k_mmq_q8_0, k_matvec_q8_0, k_matvec_q5k, &
-                 k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, k_attention
+                 k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, &
+                 k_attn_part, k_attn_combine
+  integer, parameter :: att_chunk = 256   !< = ATT_CHUNK in gpu/kernels.cu
   !> int8 activation scratch for the dp4a (MMQ) prefill kernels: Xq (n_in, n_batch)
   !> int8 and Xd (n_in/32, n_batch) float2 (scale, sum); sized in gpu_offload.
   logical :: use_mmq = .true.
@@ -210,7 +212,8 @@ module fortinfer_cuda
     integer(c_int64_t) :: rope_ff = 0     !< rope_freqs divisors (0 = none)
     integer :: n_batch = 1                !< token columns in the activation buffers
     !> activations, column k = token k: x/xb/xb2 (dim, n_batch), hb/hb2 (hidden, n_batch),
-    !> q/att_out (q_dim, n_batch), att (max_seq, n_heads, n_batch)
+    !> q/att_out (q_dim, n_batch), att = split-K attention partials
+    !> (head_dim + 2, ceil(max_seq / att_chunk), n_heads, n_batch)
     integer(c_int64_t) :: x = 0, xb = 0, xb2 = 0, hb = 0, hb2 = 0, q = 0, att = 0, att_out = 0, logits = 0
     integer(i64)       :: bytes = 0       !< device memory in use
   end type gpu_model_t
@@ -287,7 +290,8 @@ contains
     if (.not. get_fn('fi_add', k_add, msg)) return
     if (.not. get_fn('fi_swiglu', k_swiglu, msg)) return
     if (.not. get_fn('fi_rope', k_rope, msg)) return
-    if (.not. get_fn('fi_attention', k_attention, msg)) return
+    if (.not. get_fn('fi_attn_part', k_attn_part, msg)) return
+    if (.not. get_fn('fi_attn_combine', k_attn_combine, msg)) return
     if (have_tc) then
       if (.not. get_fn('fi_tc_q4k', k_tc_q4k, msg)) return
       if (.not. get_fn('fi_tc_q5k', k_tc_q5k, msg)) return
@@ -461,7 +465,7 @@ contains
     integer, intent(in)  :: n_batch
     integer(c_size_t) :: vfree, vtotal
     integer :: nb
-    integer(i64) :: per_layer, kv_bytes, act_bytes, head_bytes, budget
+    integer(i64) :: per_layer, kv_bytes, act_bytes, head_bytes, budget, att_floats
     integer :: want, l, q_dim, kv_dim, max_in
     logical :: with_output
 
@@ -472,8 +476,9 @@ contains
     max_in = max(cfg%dim, cfg%hidden_dim, cfg%n_heads * cfg%head_dim)
     want = cfg%n_layers
     if (n_gpu > 0) want = min(n_gpu, cfg%n_layers)
-    nb = int(max(1_i64, min(int(max(n_batch, 1), i64), &
-             536870912_i64 / (4_i64 * cfg%max_seq * cfg%n_heads))))
+    ! attention scratch per token: chunk partials (m, l, acc(hd)) for every head
+    att_floats = int(att_nchunk(cfg%max_seq), i64) * (cfg%head_dim + 2) * cfg%n_heads
+    nb = int(max(1_i64, min(int(max(n_batch, 1), i64), 536870912_i64 / (4_i64 * att_floats))))
 
     ! --- size the request against free VRAM (keep 5% + 256 MiB headroom)
     call check(cuMemGetInfo(vfree, vtotal), 'cuMemGetInfo')
@@ -483,8 +488,8 @@ contains
                 mat_bytes(w%layers(1)%wv) + mat_bytes(w%layers(1)%wo) + &
                 mat_bytes(w%layers(1)%w_gate) + mat_bytes(w%layers(1)%w_up) + &
                 mat_bytes(w%layers(1)%w_down) + 4_i64 * (2 * cfg%dim + 2 * q_dim + 2 * kv_dim)
-    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + &
-                int(cfg%max_seq, i64) * cfg%n_heads) + 4_i64 * cfg%vocab_size + &
+    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + att_floats) + &
+                4_i64 * cfg%vocab_size + &
                 int(nb, i64) * max_in * 5 / 4
     if (cfg%tied_embeddings) then
       head_bytes = mat_bytes(w%token_embd) + 4_i64 * cfg%dim
@@ -508,7 +513,7 @@ contains
     g%hb2     = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
     g%q       = dalloc(g, 4_i64 * nb * q_dim)
     g%att_out = dalloc(g, 4_i64 * nb * q_dim)
-    g%att     = dalloc(g, 4_i64 * nb * cfg%max_seq * cfg%n_heads)
+    g%att     = dalloc(g, 4_i64 * nb * att_floats)
     g%logits  = dalloc(g, 4_i64 * cfg%vocab_size)
     mmq_xq    = dalloc(g, int(nb, i64) * max_in)
     mmq_xd    = dalloc(g, int(nb, i64) * max_in / 4)       ! 8 bytes per 32 inputs
@@ -692,6 +697,14 @@ contains
                               0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
   end subroutine launch2
 
+  subroutine launch3(fn, gx, gy, gz, block, params)
+    type(c_ptr), intent(in) :: fn
+    integer,     intent(in) :: gx, gy, gz, block
+    type(c_ptr), intent(in) :: params(:)
+    call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), int(gz, c_int), int(block, c_int), 1_c_int, &
+                              1_c_int, 0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+  end subroutine launch3
+
   !> RMSNorm of n token columns of length dim.
   subroutine g_rmsnorm(o, x, w, dim, eps, n)
     integer(c_int64_t), intent(in) :: o, x, w
@@ -757,15 +770,27 @@ contains
                  c_loc(a_neox), c_loc(a_nt), c_loc(a_ff)])
   end subroutine g_rope
 
+  !> Chunks of att_chunk positions per (head, token) in the attention scratch.
+  pure integer function att_nchunk(max_seq)
+    integer, intent(in) :: max_seq
+    att_nchunk = (max_seq + att_chunk - 1) / att_chunk
+  end function att_nchunk
+
+  !> Causal attention for ntok query tokens; token k sees n_pos0 + k - 1 + 1
+  !> positions.  Split-K: fi_attn_part per (chunk, head, token), then
+  !> fi_attn_combine merges the chunk softmax partials.
   subroutine g_attention(q, kc, vc, att, o, hd, nh, nkv, n_pos0, max_seq, ntok)
     integer(c_int64_t), intent(in) :: q, kc, vc, att, o
     integer, intent(in) :: hd, nh, nkv, n_pos0, max_seq, ntok
     integer(c_int64_t), target :: a_q, a_k, a_v, a_a, a_o
-    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_ms
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc
     a_q = q; a_k = kc; a_v = vc; a_a = att; a_o = o
-    a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_ms = max_seq
-    call launch2(k_attention, nh, ntok, 256, [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), c_loc(a_o), &
-                 c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_ms)])
+    a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_nc = att_nchunk(max_seq)
+    call launch3(k_attn_part, att_nchunk(n_pos0 + ntok - 1), nh, ntok, 256, &
+                 [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                  c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc)])
+    call launch2(k_attn_combine, nh, ntok, hd, &
+                 [c_loc(a_a), c_loc(a_o), c_loc(a_hd), c_loc(a_nh), c_loc(a_np), c_loc(a_nc)])
   end subroutine g_attention
 
   ! ===================================================== layer forward =====

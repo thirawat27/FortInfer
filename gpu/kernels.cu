@@ -945,57 +945,83 @@ extern "C" __global__ void fi_rope(float* v, int hd, int nheads, int n_rot, int 
     p[i1] = a * s + b * c;
 }
 
-// Causal GQA attention.  Launch: grid (nh, ntok), block 256; head_dim <= 256.
-// Query token k (blockIdx.y) sees cache positions 0 .. n_pos0 + k - 1.
-//   q(hd, nh, ntok), kc/vc(hd, nkv, max_seq), att(max_seq, nh, ntok), out(hd, nh, ntok)
-// Scores: one warp per cache position (lanes stride the head dimension, so
-// K reads are coalesced).  Output: the block is split into blockDim/hd groups
-// that each sum a strided subset of positions, then the groups are reduced.
-extern "C" __global__ void fi_attention(const float* q, const float* kc, const float* vc, float* att,
-                                        float* out, int hd, int nh, int nkv, int n_pos0, int max_seq) {
+// Causal GQA attention, flash-decoding style (split-K + online softmax).
+// Query token k sees cache positions 0 .. n_pos0 + k - 1, cut into chunks of
+// ATT_CHUNK positions that run as independent blocks, so a long context is
+// spread over many SMs instead of nh blocks walking it serially.
+//   q(hd, nh, ntok), kc/vc(hd, nkv, max_seq), out(hd, nh, ntok)
+//   part(hd + 2, nchunk_max, nh, ntok): per chunk (max score m, sum l, acc[hd]),
+//   acc = sum_t exp(s_t - m) v_t (unnormalised)
+#define ATT_CHUNK 256
+
+// Launch: grid (nchunks, nh, ntok), block 256; head_dim <= 256.
+// Scores: one warp per position (lanes stride head_dim, K reads coalesced).
+// Values: blockDim/hd groups sum strided positions, then reduce in shared.
+extern "C" __global__ void fi_attn_part(const float* q, const float* kc, const float* vc, float* part,
+                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max) {
     __shared__ float qs[256];
-    __shared__ float part[256];
-    int h = blockIdx.x;
+    __shared__ float sc[ATT_CHUNK];
+    __shared__ float red[256];
+    int c = blockIdx.x, h = blockIdx.y, k = blockIdx.z;
+    int n_pos = n_pos0 + k;
+    int t0 = c * ATT_CHUNK;
+    if (t0 >= n_pos) return;                        // beyond this token's causal window
+    int nt = min(ATT_CHUNK, n_pos - t0);
     int g = h / (nh / nkv);
-    int n_pos = n_pos0 + blockIdx.y;
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
-    q   += (long long)blockIdx.y * nh * hd;
-    out += (long long)blockIdx.y * nh * hd;
-    att += (long long)blockIdx.y * nh * max_seq;
-    float* a = att + (long long)h * max_seq;
+    const float* qh = q + ((long long)k * nh + h) * hd;
     float scale = rsqrtf((float)hd);
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = q[(long long)h * hd + d];
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = qh[d];
     __syncthreads();
 
-    float mx = -3.402823e38f;
-    for (int t = warp; t < n_pos; t += nwarp) {
-        const float* k = kc + ((long long)t * nkv + g) * hd;
+    for (int i = warp; i < nt; i += nwarp) {
+        const float* kp = kc + ((long long)(t0 + i) * nkv + g) * hd;
         float s = 0.0f;
-        for (int d = lane; d < hd; d += 32) s += qs[d] * k[d];
+        for (int d = lane; d < hd; d += 32) s += qs[d] * kp[d];
         s = warp_sum(s);
-        s = __shfl_sync(0xffffffffu, s, 0) * scale;
-        if (lane == 0) a[t] = s;
-        mx = fmaxf(mx, s);
+        if (lane == 0) sc[i] = s * scale;
     }
-    mx = block_reduce(mx, 1);                       // also orders the a[] writes
+    __syncthreads();
+    float mx = -3.402823e38f;
+    for (int i = threadIdx.x; i < nt; i += blockDim.x) mx = fmaxf(mx, sc[i]);
+    mx = block_reduce(mx, 1);
     float sum = 0.0f;
-    for (int t = threadIdx.x; t < n_pos; t += blockDim.x) {
-        float e = expf(a[t] - mx);
-        a[t] = e;
+    for (int i = threadIdx.x; i < nt; i += blockDim.x) {
+        float e = expf(sc[i] - mx);
+        sc[i] = e;
         sum += e;
     }
-    sum = block_reduce(sum, 0);
-    float inv = 1.0f / sum;
-    __syncthreads();
+    sum = block_reduce(sum, 0);                     // also orders the sc[] writes
 
     int ngrp = blockDim.x / hd, grp = threadIdx.x / hd, d = threadIdx.x % hd;
     float acc = 0.0f;
     if (grp < ngrp)
-        for (int t = grp; t < n_pos; t += ngrp) acc += a[t] * vc[((long long)t * nkv + g) * hd + d];
-    if (grp < ngrp) part[threadIdx.x] = acc;
+        for (int i = grp; i < nt; i += ngrp) acc += sc[i] * vc[((long long)(t0 + i) * nkv + g) * hd + d];
+    if (grp < ngrp) red[threadIdx.x] = acc;
     __syncthreads();
+    float* P = part + (((long long)k * nh + h) * nchunk_max + c) * (hd + 2);
     if (grp == 0) {
-        for (int p = 1; p < ngrp; ++p) acc += part[p * hd + d];
-        out[(long long)h * hd + d] = acc * inv;
+        for (int p = 1; p < ngrp; ++p) acc += red[p * hd + d];
+        P[2 + d] = acc;
     }
+    if (threadIdx.x == 0) { P[0] = mx; P[1] = sum; }
+}
+
+// Merge the chunks of fi_attn_part.  Launch: grid (nh, ntok), block hd.
+extern "C" __global__ void fi_attn_combine(const float* part, float* out, int hd, int nh, int n_pos0,
+                                           int nchunk_max) {
+    int h = blockIdx.x, k = blockIdx.y, d = threadIdx.x;
+    if (d >= hd) return;
+    int nc = (n_pos0 + k + ATT_CHUNK - 1) / ATT_CHUNK;
+    const float* P = part + ((long long)k * nh + h) * nchunk_max * (hd + 2);
+    float M = -3.402823e38f;
+    for (int c = 0; c < nc; ++c) M = fmaxf(M, P[c * (hd + 2)]);
+    float L = 0.0f, acc = 0.0f;
+    for (int c = 0; c < nc; ++c) {
+        const float* pc = P + c * (hd + 2);
+        float w = expf(pc[0] - M);
+        L += w * pc[1];
+        acc += w * pc[2 + d];
+    }
+    out[((long long)k * nh + h) * hd + d] = acc / L;
 }
