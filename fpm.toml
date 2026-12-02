@@ -1,0 +1,39 @@
+name = "fortinfer"
+version = "0.1.0"
+license = "MIT"
+description = "Zero-dependency LLM inference engine (GGUF; llama / qwen2 / qwen3) in Fortran 2023"
+categories = ["machine learning"]
+keywords = ["llm", "inference", "transformer", "gguf"]
+
+# fpm passes compiler flags on the command line, not from the manifest.
+# Release (static, auto-parallel; set N to your core count):
+#   fpm build --profile release --compiler gfortran \
+#     --flag "-std=f2023 -O3 -march=native -ffast-math -funroll-loops -fopenmp -static -D_WIN32" --link-flag "-lshell32"
+# Use -std=f2018 instead of -std=f2023 with gfortran < 14; drop -D_WIN32 on Linux
+# (the CUDA backend then uses dlopen; link with -ldl on older glibc).
+# Tests:
+#   fpm test --compiler gfortran --flag "-std=f2023 -O2 -fcheck=all -D_WIN32"
+# Without fpm, build.ps1 / build.sh run the same compile.
+
+[build]
+auto-executables = false
+auto-tests = false
+auto-examples = false
+
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
+
+[library]
+source-dir = "src"
+
+[[executable]]
+name = "fortinfer"
+source-dir = "app"
+main = "main.f90"
+
+[[test]]
+name = "test_math"
+source-dir = "test"
+main = "test_math.f90"

@@ -1,0 +1,863 @@
+!> Optional NVIDIA GPU backend through the CUDA *driver* API.
+!>
+!> Nothing CUDA is linked: nvcuda.dll (Windows) / libcuda.so.1 (Linux) is
+!> opened at run time with the OS loader, entry points are resolved into
+!> Fortran procedure pointers (bind(C) abstract interfaces), and the kernels
+!> come from PTX embedded in fortinfer_cuda_ptx.  Without an NVIDIA driver
+!> gpu_init simply reports failure and FortInfer stays on the CPU path.
+!>
+!> Device data mirrors the CPU layouts exactly (GGML weight rows, KV cache
+!> (head_dim, n_kv, max_seq) per layer), so offloaded layers are a drop-in
+!> replacement for CPU layers inside `forward`.
+!>
+!> The module keeps a single process-wide CUDA context (one device).
+module fortinfer_cuda
+  use, intrinsic :: iso_c_binding
+  use fortinfer_types
+  use fortinfer_cuda_ptx, only: cuda_ptx_source, cuda_ptx_sm80
+  implicit none
+  private
+
+  integer(c_int), parameter :: cuda_success = 0
+
+  ! ------------------------------------------------------------ OS loader --
+  interface
+#ifdef _WIN32
+    function os_load(name) bind(C, name='LoadLibraryA') result(h)
+      import :: c_ptr, c_char
+      character(kind=c_char), intent(in) :: name(*)
+      type(c_ptr) :: h
+    end function os_load
+    function os_sym(h, name) bind(C, name='GetProcAddress') result(f)
+      import :: c_ptr, c_funptr, c_char
+      type(c_ptr), value :: h
+      character(kind=c_char), intent(in) :: name(*)
+      type(c_funptr) :: f
+    end function os_sym
+#else
+    function c_dlopen(name, flag) bind(C, name='dlopen') result(h)
+      import :: c_ptr, c_char, c_int
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), value :: flag
+      type(c_ptr) :: h
+    end function c_dlopen
+    function os_sym(h, name) bind(C, name='dlsym') result(f)
+      import :: c_ptr, c_funptr, c_char
+      type(c_ptr), value :: h
+      character(kind=c_char), intent(in) :: name(*)
+      type(c_funptr) :: f
+    end function os_sym
+#endif
+  end interface
+
+  ! ---------------------------------------------- CUDA driver signatures --
+  abstract interface
+    function i_cuInit(flags) bind(C) result(r)
+      import :: c_int
+      integer(c_int), value :: flags
+      integer(c_int) :: r
+    end function
+    function i_cuDeviceGet(dev, ordinal) bind(C) result(r)
+      import :: c_int
+      integer(c_int), intent(out) :: dev
+      integer(c_int), value :: ordinal
+      integer(c_int) :: r
+    end function
+    function i_cuDeviceGetName(name, length, dev) bind(C) result(r)
+      import :: c_int, c_char
+      character(kind=c_char), intent(out) :: name(*)
+      integer(c_int), value :: length, dev
+      integer(c_int) :: r
+    end function
+    function i_cuDeviceGetAttribute(v, attrib, dev) bind(C) result(r)
+      import :: c_int
+      integer(c_int), intent(out) :: v
+      integer(c_int), value :: attrib, dev
+      integer(c_int) :: r
+    end function
+    function i_cuCtxCreate(ctx, flags, dev) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), intent(out) :: ctx
+      integer(c_int), value :: flags, dev
+      integer(c_int) :: r
+    end function
+    function i_cuModuleLoadData(module, image) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), intent(out) :: module
+      type(c_ptr), value :: image
+      integer(c_int) :: r
+    end function
+    function i_cuModuleGetFunction(fn, module, name) bind(C) result(r)
+      import :: c_int, c_ptr, c_char
+      type(c_ptr), intent(out) :: fn
+      type(c_ptr), value :: module
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int) :: r
+    end function
+    function i_cuMemAlloc(dptr, bytes) bind(C) result(r)
+      import :: c_int, c_int64_t, c_size_t
+      integer(c_int64_t), intent(out) :: dptr
+      integer(c_size_t), value :: bytes
+      integer(c_int) :: r
+    end function
+    function i_cuMemFree(dptr) bind(C) result(r)
+      import :: c_int, c_int64_t
+      integer(c_int64_t), value :: dptr
+      integer(c_int) :: r
+    end function
+    function i_cuMemcpyHtoD(dst, src, bytes) bind(C) result(r)
+      import :: c_int, c_int64_t, c_ptr, c_size_t
+      integer(c_int64_t), value :: dst
+      type(c_ptr), value :: src
+      integer(c_size_t), value :: bytes
+      integer(c_int) :: r
+    end function
+    function i_cuMemcpyDtoH(dst, src, bytes) bind(C) result(r)
+      import :: c_int, c_int64_t, c_ptr, c_size_t
+      type(c_ptr), value :: dst
+      integer(c_int64_t), value :: src
+      integer(c_size_t), value :: bytes
+      integer(c_int) :: r
+    end function
+    function i_cuMemcpyDtoD(dst, src, bytes) bind(C) result(r)
+      import :: c_int, c_int64_t, c_size_t
+      integer(c_int64_t), value :: dst, src
+      integer(c_size_t), value :: bytes
+      integer(c_int) :: r
+    end function
+    function i_cuMemsetD8(dst, val, bytes) bind(C) result(r)
+      import :: c_int, c_int64_t, c_size_t, c_signed_char
+      integer(c_int64_t), value :: dst
+      integer(c_signed_char), value :: val
+      integer(c_size_t), value :: bytes
+      integer(c_int) :: r
+    end function
+    function i_cuMemGetInfo(free, total) bind(C) result(r)
+      import :: c_int, c_size_t
+      integer(c_size_t), intent(out) :: free, total
+      integer(c_int) :: r
+    end function
+    function i_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shmem, stream, params, extra) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: f
+      integer(c_int), value :: gx, gy, gz, bx, by, bz, shmem
+      type(c_ptr), value :: stream
+      type(c_ptr), intent(in) :: params(*)
+      type(c_ptr), value :: extra
+      integer(c_int) :: r
+    end function
+    function i_cuCtxSynchronize() bind(C) result(r)
+      import :: c_int
+      integer(c_int) :: r
+    end function
+  end interface
+
+  procedure(i_cuInit),              pointer :: cuInit              => null()
+  procedure(i_cuDeviceGet),         pointer :: cuDeviceGet         => null()
+  procedure(i_cuDeviceGetName),     pointer :: cuDeviceGetName     => null()
+  procedure(i_cuDeviceGetAttribute), pointer :: cuDeviceGetAttribute => null()
+  procedure(i_cuCtxCreate),         pointer :: cuCtxCreate         => null()
+  procedure(i_cuModuleLoadData),    pointer :: cuModuleLoadData    => null()
+  procedure(i_cuModuleGetFunction), pointer :: cuModuleGetFunction => null()
+  procedure(i_cuMemAlloc),          pointer :: cuMemAlloc          => null()
+  procedure(i_cuMemFree),           pointer :: cuMemFree           => null()
+  procedure(i_cuMemcpyHtoD),        pointer :: cuMemcpyHtoD        => null()
+  procedure(i_cuMemcpyDtoH),        pointer :: cuMemcpyDtoH        => null()
+  procedure(i_cuMemcpyDtoD),        pointer :: cuMemcpyDtoD        => null()
+  procedure(i_cuMemsetD8),          pointer :: cuMemsetD8          => null()
+  procedure(i_cuMemGetInfo),        pointer :: cuMemGetInfo        => null()
+  procedure(i_cuLaunchKernel),      pointer :: cuLaunchKernel      => null()
+  procedure(i_cuCtxSynchronize),    pointer :: cuCtxSynchronize    => null()
+
+  ! ------------------------------------------------------ process state ----
+  logical     :: initialised = .false.
+  type(c_ptr) :: ctx = c_null_ptr, cu_mod = c_null_ptr
+  type(c_ptr) :: k_matvec, k_matvec_q4k, k_matvec_q6k, k_matmul, k_matmul_q4k, k_matmul_q6k, &
+                 k_quantize_q8, k_mmq_q4k, k_mmq_q6k, k_mmq_q5k, k_mmq_q8_0, k_matvec_q8_0, k_matvec_q5k, &
+                 k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, k_attention
+  !> int8 activation scratch for the dp4a (MMQ) prefill kernels: Xq (n_in, n_batch)
+  !> int8 and Xd (n_in/32, n_batch) float2 (scale, sum); sized in gpu_offload.
+  logical :: use_mmq = .true.
+  !> int8 tensor-core (mma.sync) prefill kernels: available on compute capability
+  !> >= 8.0 when the compute_80 PTX image loaded; use_tc can switch them off.
+  logical :: have_tc = .false., use_tc = .true.
+  integer :: cc_major = 0, cc_minor = 0
+  integer(c_int64_t) :: mmq_xq = 0, mmq_xd = 0
+  character(len=:), allocatable, target :: ptx_image
+  character(len=:), allocatable :: device_name
+
+  ! ------------------------------------------------------- device model ----
+  type, public :: gpu_mat_t
+    integer(c_int64_t) :: ptr = 0
+    integer      :: gtype = 0, n_in = 0, n_out = 0
+    integer(i64) :: row_bytes = 0
+  end type gpu_mat_t
+
+  type, public :: gpu_layer_t
+    type(gpu_mat_t) :: wq, wk, wv, wo, w_gate, w_up, w_down
+    integer(c_int64_t) :: attn_norm = 0, ffn_norm = 0
+    integer(c_int64_t) :: bq = 0, bk = 0, bv = 0, q_norm = 0, k_norm = 0
+    integer(c_int64_t) :: kcache = 0, vcache = 0
+  end type gpu_layer_t
+
+  type, public :: gpu_model_t
+    logical :: active = .false.
+    integer :: first_layer = huge(1)      !< layers >= first_layer run on the GPU
+    logical :: output_on_gpu = .false.
+    type(gpu_layer_t), allocatable :: layers(:)
+    type(gpu_mat_t)    :: output
+    integer(c_int64_t) :: output_norm = 0
+    integer(c_int64_t) :: rope_ff = 0     !< rope_freqs divisors (0 = none)
+    integer :: n_batch = 1                !< token columns in the activation buffers
+    !> activations, column k = token k: x/xb/xb2 (dim, n_batch), hb/hb2 (hidden, n_batch),
+    !> q/att_out (q_dim, n_batch), att (max_seq, n_heads, n_batch)
+    integer(c_int64_t) :: x = 0, xb = 0, xb2 = 0, hb = 0, hb2 = 0, q = 0, att = 0, att_out = 0, logits = 0
+    integer(i64)       :: bytes = 0       !< device memory in use
+  end type gpu_model_t
+
+  public :: gpu_init, gpu_device_name, gpu_offload, gpu_layer_forward, gpu_output, gpu_free, gpu_kv_shift, gpu_alloc
+  public :: gpu_upload_vec, gpu_download_vec, gpu_upload_mat, gpu_column, gpu_set_mmq, gpu_set_tc, gpu_has_tc, gpu_matmul_host
+
+contains
+
+  ! ===================================================== initialisation ===
+
+  !> Load the driver, create a context on device 0 and JIT the embedded PTX.
+  subroutine gpu_init(ok, msg)
+    logical, intent(out) :: ok
+    character(len=:), allocatable, intent(out) :: msg
+    type(c_ptr) :: lib
+    integer(c_int) :: dev, r
+    character(kind=c_char) :: name(256)
+    integer :: i
+
+    ok = initialised
+    if (ok) return
+#ifdef _WIN32
+    lib = os_load('nvcuda.dll' // c_null_char)
+#else
+    lib = c_dlopen('libcuda.so.1' // c_null_char, 2_c_int)
+#endif
+    if (.not. c_associated(lib)) then
+      msg = 'no NVIDIA driver found (nvcuda.dll / libcuda.so.1)'
+      return
+    end if
+    if (.not. bind_all(lib)) then
+      msg = 'NVIDIA driver is missing required CUDA entry points'
+      return
+    end if
+    r = cuInit(0_c_int);                      if (fail(r, 'cuInit', msg)) return
+    r = cuDeviceGet(dev, 0_c_int);            if (fail(r, 'cuDeviceGet', msg)) return
+    r = cuDeviceGetName(name, 256_c_int, dev); if (fail(r, 'cuDeviceGetName', msg)) return
+    device_name = ''
+    do i = 1, 256
+      if (name(i) == c_null_char) exit
+      device_name = device_name // name(i)
+    end do
+    r = cuCtxCreate(ctx, 0_c_int, dev);       if (fail(r, 'cuCtxCreate', msg)) return
+    ! compute capability (attributes 75 / 76): sm_80+ gets the image with tensor-core kernels
+    if (cuDeviceGetAttribute(cc_major, 75_c_int, dev) /= 0) cc_major = 0
+    if (cuDeviceGetAttribute(cc_minor, 76_c_int, dev) /= 0) cc_minor = 0
+    have_tc = .false.
+    if (cc_major >= 8) then
+      call cuda_ptx_sm80(ptx_image)              ! NUL-terminated, heap-allocated
+      have_tc = cuModuleLoadData(cu_mod, c_loc(ptx_image)) == 0
+    end if
+    if (.not. have_tc) then
+      call cuda_ptx_source(ptx_image)
+      r = cuModuleLoadData(cu_mod, c_loc(ptx_image)); if (fail(r, 'cuModuleLoadData (PTX JIT)', msg)) return
+    end if
+    deallocate(ptx_image)
+    if (.not. get_fn('fi_matvec', k_matvec, msg)) return
+    if (.not. get_fn('fi_matvec_q4k', k_matvec_q4k, msg)) return
+    if (.not. get_fn('fi_matvec_q6k', k_matvec_q6k, msg)) return
+    if (.not. get_fn('fi_matmul', k_matmul, msg)) return
+    if (.not. get_fn('fi_matmul_q4k', k_matmul_q4k, msg)) return
+    if (.not. get_fn('fi_matmul_q6k', k_matmul_q6k, msg)) return
+    if (.not. get_fn('fi_quantize_q8', k_quantize_q8, msg)) return
+    if (.not. get_fn('fi_mmq_q4k', k_mmq_q4k, msg)) return
+    if (.not. get_fn('fi_mmq_q6k', k_mmq_q6k, msg)) return
+    if (.not. get_fn('fi_mmq_q5k', k_mmq_q5k, msg)) return
+    if (.not. get_fn('fi_mmq_q8_0', k_mmq_q8_0, msg)) return
+    if (.not. get_fn('fi_matvec_q8_0', k_matvec_q8_0, msg)) return
+    if (.not. get_fn('fi_matvec_q5k', k_matvec_q5k, msg)) return
+    if (.not. get_fn('fi_add_bias', k_add_bias, msg)) return
+    if (.not. get_fn('fi_rmsnorm', k_rmsnorm, msg)) return
+    if (.not. get_fn('fi_rmsnorm_heads', k_rmsnorm_heads, msg)) return
+    if (.not. get_fn('fi_add', k_add, msg)) return
+    if (.not. get_fn('fi_swiglu', k_swiglu, msg)) return
+    if (.not. get_fn('fi_rope', k_rope, msg)) return
+    if (.not. get_fn('fi_attention', k_attention, msg)) return
+    if (have_tc) then
+      if (.not. get_fn('fi_tc_q4k', k_tc_q4k, msg)) return
+      if (.not. get_fn('fi_tc_q5k', k_tc_q5k, msg)) return
+      if (.not. get_fn('fi_tc_q6k', k_tc_q6k, msg)) return
+      if (.not. get_fn('fi_tc_q8_0', k_tc_q8_0, msg)) return
+    end if
+    initialised = .true.
+    ok = .true.
+    msg = ''
+  end subroutine gpu_init
+
+  function gpu_device_name() result(s)
+    character(len=:), allocatable :: s
+    s = 'none'
+    if (allocated(device_name)) s = device_name
+  end function gpu_device_name
+
+  logical function bind_all(lib)
+    type(c_ptr), intent(in) :: lib
+    type(c_funptr) :: f
+    bind_all = .false.
+    f = sym('cuInit');                if (.not. c_associated(f)) return; call c_f_procpointer(f, cuInit)
+    f = sym('cuDeviceGet');           if (.not. c_associated(f)) return; call c_f_procpointer(f, cuDeviceGet)
+    f = sym('cuDeviceGetName');       if (.not. c_associated(f)) return; call c_f_procpointer(f, cuDeviceGetName)
+    f = sym('cuDeviceGetAttribute');  if (.not. c_associated(f)) return; call c_f_procpointer(f, cuDeviceGetAttribute)
+    f = sym('cuCtxCreate_v2');        if (.not. c_associated(f)) return; call c_f_procpointer(f, cuCtxCreate)
+    f = sym('cuModuleLoadData');      if (.not. c_associated(f)) return; call c_f_procpointer(f, cuModuleLoadData)
+    f = sym('cuModuleGetFunction');   if (.not. c_associated(f)) return; call c_f_procpointer(f, cuModuleGetFunction)
+    f = sym('cuMemAlloc_v2');         if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemAlloc)
+    f = sym('cuMemFree_v2');          if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemFree)
+    f = sym('cuMemcpyHtoD_v2');       if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemcpyHtoD)
+    f = sym('cuMemcpyDtoH_v2');       if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemcpyDtoH)
+    f = sym('cuMemcpyDtoD_v2');       if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemcpyDtoD)
+    f = sym('cuMemsetD8_v2');         if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemsetD8)
+    f = sym('cuMemGetInfo_v2');       if (.not. c_associated(f)) return; call c_f_procpointer(f, cuMemGetInfo)
+    f = sym('cuLaunchKernel');        if (.not. c_associated(f)) return; call c_f_procpointer(f, cuLaunchKernel)
+    f = sym('cuCtxSynchronize');      if (.not. c_associated(f)) return; call c_f_procpointer(f, cuCtxSynchronize)
+    bind_all = .true.
+  contains
+    type(c_funptr) function sym(name)
+      character(len=*), intent(in) :: name
+      sym = os_sym(lib, name // c_null_char)
+    end function sym
+  end function bind_all
+
+  logical function get_fn(name, fn, msg)
+    character(len=*), intent(in)  :: name
+    type(c_ptr),      intent(out) :: fn
+    character(len=:), allocatable, intent(inout) :: msg
+    integer(c_int) :: r
+    r = cuModuleGetFunction(fn, cu_mod, name // c_null_char)
+    get_fn = .not. fail(r, 'cuModuleGetFunction ' // name, msg)
+  end function get_fn
+
+  logical function fail(r, what, msg)
+    integer(c_int),   intent(in) :: r
+    character(len=*), intent(in) :: what
+    character(len=:), allocatable, intent(inout) :: msg
+    character(len=16) :: code
+    fail = r /= cuda_success
+    if (fail) then
+      write (code, '(i0)') r
+      msg = what // ' failed (CUresult ' // trim(code) // ')'
+    end if
+  end function fail
+
+  !> Abort on an unexpected driver error after initialisation succeeded.
+  subroutine check(r, what)
+    integer(c_int),   intent(in) :: r
+    character(len=*), intent(in) :: what
+    character(len=:), allocatable :: msg
+    if (fail(r, what, msg)) error stop 'FortInfer CUDA error: ' // msg
+  end subroutine check
+
+  ! ====================================================== memory helpers ===
+
+  integer(c_int64_t) function dalloc(g, bytes) result(p)
+    type(gpu_model_t), intent(inout) :: g
+    integer(i64),      intent(in)    :: bytes
+    call check(cuMemAlloc(p, int(max(bytes, 4_i64), c_size_t)), 'cuMemAlloc')
+    g%bytes = g%bytes + bytes
+  end function dalloc
+
+  integer(c_int64_t) function upload_vec(g, v) result(p)
+    type(gpu_model_t), intent(inout) :: g
+    real(sp), intent(in), target :: v(:)
+    p = dalloc(g, 4_i64 * size(v))
+    call check(cuMemcpyHtoD(p, c_loc(v), int(4 * size(v), c_size_t)), 'cuMemcpyHtoD')
+  end function upload_vec
+
+  !> Device buffer of n floats counted in g%bytes (used by tests).
+  integer(c_int64_t) function gpu_alloc(g, n) result(p)
+    type(gpu_model_t), intent(inout) :: g
+    integer,           intent(in)    :: n
+    p = dalloc(g, 4_i64 * n)
+  end function gpu_alloc
+
+  !> Copy a host vector to an existing device buffer.
+  subroutine gpu_upload_vec(dst, v)
+    integer(c_int64_t), intent(in) :: dst
+    real(sp), intent(in), target :: v(:)
+    call check(cuMemcpyHtoD(dst, c_loc(v), int(4 * size(v), c_size_t)), 'cuMemcpyHtoD')
+  end subroutine gpu_upload_vec
+
+  !> Copy a contiguous host matrix (column-major) to an existing device buffer.
+  subroutine gpu_upload_mat(dst, a)
+    integer(c_int64_t), intent(in) :: dst
+    real(sp), intent(in), target, contiguous :: a(:,:)
+    call check(cuMemcpyHtoD(dst, c_loc(a), int(4_i64 * size(a, kind=i64), c_size_t)), 'cuMemcpyHtoD')
+  end subroutine gpu_upload_mat
+
+  !> Device address of column k (1-based) of a buffer with n floats per column.
+  pure integer(c_int64_t) function gpu_column(base, n, k)
+    integer(c_int64_t), intent(in) :: base
+    integer, intent(in) :: n, k
+    gpu_column = base + 4_c_int64_t * n * (k - 1)
+  end function gpu_column
+
+  !> Copy a device buffer into a host vector (synchronises the GPU).
+  subroutine gpu_download_vec(v, src)
+    real(sp), intent(inout), target :: v(:)
+    integer(c_int64_t), intent(in) :: src
+    call check(cuMemcpyDtoH(c_loc(v), src, int(4 * size(v), c_size_t)), 'cuMemcpyDtoH')
+  end subroutine gpu_download_vec
+
+  !> Upload a weight matrix (GGML rows, any supported type) and optionally
+  !> release the host copy.
+  subroutine upload_mat(g, m, d, release)
+    type(gpu_model_t), intent(inout) :: g
+    type(qmatrix_t), intent(inout), target :: m
+    type(gpu_mat_t), intent(out) :: d
+    logical, intent(in) :: release
+    integer(i64) :: bytes
+    d%gtype = m%gtype; d%n_in = m%n_in; d%n_out = m%n_out
+    if (m%gtype == ggml_f32) then
+      d%row_bytes = 4_i64 * m%n_in
+      bytes = d%row_bytes * m%n_out
+      d%ptr = dalloc(g, bytes)
+      call check(cuMemcpyHtoD(d%ptr, c_loc(m%f), int(bytes, c_size_t)), 'cuMemcpyHtoD')
+      if (release) deallocate(m%f)
+    else
+      d%row_bytes = m%row_bytes
+      bytes = d%row_bytes * m%n_out
+      d%ptr = dalloc(g, bytes)
+      call check(cuMemcpyHtoD(d%ptr, c_loc(m%q), int(bytes, c_size_t)), 'cuMemcpyHtoD')
+      if (release) deallocate(m%q)
+    end if
+  end subroutine upload_mat
+
+  pure integer(i64) function mat_bytes(m)
+    type(qmatrix_t), intent(in) :: m
+    if (m%gtype == ggml_f32) then
+      mat_bytes = 4_i64 * m%n_in * m%n_out
+    else
+      mat_bytes = m%row_bytes * m%n_out
+    end if
+  end function mat_bytes
+
+  ! =========================================================== offload =====
+
+  !> Move the last n_gpu layers (all when n_gpu < 0 or >= n_layers, which also
+  !> moves the output head) to the GPU, releasing their host weights.  The layer
+  !> count is reduced automatically to what fits in free VRAM.  n_batch is the
+  !> largest prompt chunk processed at once (capped so attention scratch <= 512 MiB).
+  subroutine gpu_offload(cfg, w, g, n_gpu, n_done, n_batch)
+    type(model_config_t),  intent(in)    :: cfg
+    type(model_weights_t), intent(inout) :: w
+    type(gpu_model_t),     intent(out)   :: g
+    integer, intent(in)  :: n_gpu
+    integer, intent(out) :: n_done
+    integer, intent(in)  :: n_batch
+    integer(c_size_t) :: vfree, vtotal
+    integer :: nb
+    integer(i64) :: per_layer, kv_bytes, act_bytes, head_bytes, budget
+    integer :: want, l, q_dim, kv_dim, max_in
+    logical :: with_output
+
+    n_done = 0
+    if (.not. initialised .or. n_gpu == 0) return
+    q_dim  = cfg%n_heads * cfg%head_dim
+    kv_dim = cfg%n_kv_heads * cfg%head_dim
+    max_in = max(cfg%dim, cfg%hidden_dim, cfg%n_heads * cfg%head_dim)
+    want = cfg%n_layers
+    if (n_gpu > 0) want = min(n_gpu, cfg%n_layers)
+    nb = int(max(1_i64, min(int(max(n_batch, 1), i64), &
+             536870912_i64 / (4_i64 * cfg%max_seq * cfg%n_heads))))
+
+    ! --- size the request against free VRAM (keep 5% + 256 MiB headroom)
+    call check(cuMemGetInfo(vfree, vtotal), 'cuMemGetInfo')
+    budget = int(real(vfree, dp) * 0.95_dp, i64) - 268435456_i64
+    kv_bytes = 2_i64 * 4 * kv_dim * cfg%max_seq
+    per_layer = kv_bytes + mat_bytes(w%layers(1)%wq) + mat_bytes(w%layers(1)%wk) + &
+                mat_bytes(w%layers(1)%wv) + mat_bytes(w%layers(1)%wo) + &
+                mat_bytes(w%layers(1)%w_gate) + mat_bytes(w%layers(1)%w_up) + &
+                mat_bytes(w%layers(1)%w_down) + 4_i64 * (2 * cfg%dim + 2 * q_dim + 2 * kv_dim)
+    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + &
+                int(cfg%max_seq, i64) * cfg%n_heads) + 4_i64 * cfg%vocab_size + &
+                int(nb, i64) * max_in * 5 / 4
+    if (cfg%tied_embeddings) then
+      head_bytes = mat_bytes(w%token_embd) + 4_i64 * cfg%dim
+    else
+      head_bytes = mat_bytes(w%output) + 4_i64 * cfg%dim
+    end if
+    with_output = want == cfg%n_layers .and. act_bytes + head_bytes + per_layer * want <= budget
+    if (.not. with_output) want = int(max(0_i64, min(int(want, i64), (budget - act_bytes) / per_layer)))
+    if (want == 0) return
+
+    g%first_layer = cfg%n_layers - want + 1
+    if (allocated(w%rope_freqs)) g%rope_ff = upload_vec(g, w%rope_freqs)
+    g%output_on_gpu = with_output
+    allocate(g%layers(cfg%n_layers))
+
+    g%n_batch = nb
+    g%x       = dalloc(g, 4_i64 * nb * cfg%dim)
+    g%xb      = dalloc(g, 4_i64 * nb * cfg%dim)
+    g%xb2     = dalloc(g, 4_i64 * nb * cfg%dim)
+    g%hb      = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
+    g%hb2     = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
+    g%q       = dalloc(g, 4_i64 * nb * q_dim)
+    g%att_out = dalloc(g, 4_i64 * nb * q_dim)
+    g%att     = dalloc(g, 4_i64 * nb * cfg%max_seq * cfg%n_heads)
+    g%logits  = dalloc(g, 4_i64 * cfg%vocab_size)
+    mmq_xq    = dalloc(g, int(nb, i64) * max_in)
+    mmq_xd    = dalloc(g, int(nb, i64) * max_in / 4)       ! 8 bytes per 32 inputs
+
+    do l = g%first_layer, cfg%n_layers
+      associate (h => w%layers(l), d => g%layers(l))
+        call upload_mat(g, h%wq, d%wq, .true.)
+        call upload_mat(g, h%wk, d%wk, .true.)
+        call upload_mat(g, h%wv, d%wv, .true.)
+        call upload_mat(g, h%wo, d%wo, .true.)
+        call upload_mat(g, h%w_gate, d%w_gate, .true.)
+        call upload_mat(g, h%w_up,   d%w_up,   .true.)
+        call upload_mat(g, h%w_down, d%w_down, .true.)
+        d%attn_norm = upload_vec(g, h%attn_norm)
+        d%ffn_norm  = upload_vec(g, h%ffn_norm)
+        if (cfg%has_qkv_bias) then
+          d%bq = upload_vec(g, h%bq); d%bk = upload_vec(g, h%bk); d%bv = upload_vec(g, h%bv)
+        end if
+        if (cfg%has_qk_norm) then
+          d%q_norm = upload_vec(g, h%q_norm); d%k_norm = upload_vec(g, h%k_norm)
+        end if
+        d%kcache = dalloc(g, kv_bytes / 2)
+        d%vcache = dalloc(g, kv_bytes / 2)
+        call check(cuMemsetD8(d%kcache, 0_c_signed_char, int(kv_bytes / 2, c_size_t)), 'cuMemsetD8')
+        call check(cuMemsetD8(d%vcache, 0_c_signed_char, int(kv_bytes / 2, c_size_t)), 'cuMemsetD8')
+      end associate
+    end do
+
+    if (with_output) then
+      g%output_norm = upload_vec(g, w%output_norm)
+      if (cfg%tied_embeddings) then
+        call upload_mat(g, w%token_embd, g%output, .false.)   ! host copy still used for lookup
+      else
+        call upload_mat(g, w%output, g%output, .true.)
+      end if
+    end if
+    call check(cuCtxSynchronize(), 'cuCtxSynchronize')
+    g%active = .true.
+    n_done = want
+  end subroutine gpu_offload
+
+  !> Test hook: Y(:, 1:n) = W X(:, 1:n) through the GPU kernels exactly as the
+  !> model uses them (mat-vec for n = 1, mat-mul otherwise).  Temporary device
+  !> buffers are released afterwards.  Requires gpu_init.
+  subroutine gpu_matmul_host(w, x, y)
+    type(qmatrix_t), intent(inout), target :: w
+    real(sp), intent(in), target, contiguous :: x(:,:)
+    real(sp), intent(inout), target, contiguous :: y(:,:)
+    type(gpu_model_t) :: g
+    type(gpu_mat_t) :: d
+    integer(c_int64_t) :: dx, dy, sq, sd
+    integer :: n
+    n = size(x, 2)
+    sq = mmq_xq; sd = mmq_xd
+    call upload_mat(g, w, d, .false.)
+    dx = dalloc(g, 4_i64 * size(x, kind=i64)); dy = dalloc(g, 4_i64 * size(y, kind=i64))
+    mmq_xq = dalloc(g, int(w%n_in, i64) * n); mmq_xd = dalloc(g, int(w%n_in, i64) * n / 4 + 8)
+    call gpu_upload_mat(dx, x)
+    call g_matmul(d, dx, dy, n)
+    call check(cuMemcpyDtoH(c_loc(y), dy, int(4_i64 * size(y, kind=i64), c_size_t)), 'cuMemcpyDtoH')
+    call check(cuMemFree(d%ptr), 'cuMemFree'); call check(cuMemFree(dx), 'cuMemFree')
+    call check(cuMemFree(dy), 'cuMemFree'); call check(cuMemFree(mmq_xq), 'cuMemFree')
+    call check(cuMemFree(mmq_xd), 'cuMemFree')
+    mmq_xq = sq; mmq_xd = sd
+  end subroutine gpu_matmul_host
+
+  !> Choose the prefill mat-mul for Q4_K / Q6_K: int8 dp4a (default) or FP32.
+  !> Use the tensor-core kernels for int8 prefill when the GPU has them (default on).
+  subroutine gpu_set_tc(on)
+    logical, intent(in) :: on
+    use_tc = on
+  end subroutine gpu_set_tc
+
+  !> True when the int8 tensor-core kernels are loaded (sm_80+).
+  logical function gpu_has_tc()
+    gpu_has_tc = have_tc
+  end function gpu_has_tc
+
+  subroutine gpu_set_mmq(on)
+    logical, intent(in) :: on
+    use_mmq = on
+  end subroutine gpu_set_mmq
+
+  subroutine gpu_free(g)
+    type(gpu_model_t), intent(inout) :: g
+    type(gpu_model_t) :: empty
+    ! Device memory is released with the process-wide context at exit.
+    g = empty
+  end subroutine gpu_free
+
+  ! ======================================================== launchers ======
+
+  subroutine launch(fn, grid, block, params)
+    type(c_ptr), intent(in) :: fn
+    integer,     intent(in) :: grid, block
+    type(c_ptr), intent(in) :: params(:)
+    call check(cuLaunchKernel(fn, int(grid, c_int), 1_c_int, 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
+                              0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+  end subroutine launch
+
+  !> Y(:, 1:n) = W X(:, 1:n).  A single token uses the mat-vec kernels
+  !> (specialised Q8_0 / Q4_K / Q5_K / Q6_K); several tokens use the int8 dp4a
+  !> kernels for Q8_0 / Q4_K / Q5_K / Q6_K (or FP32 tiled kernels with
+  !> --no-mmq), and the generic per-element mat-mul for every other type.
+  subroutine g_matmul(m, x, y, n)
+    type(gpu_mat_t),    intent(in) :: m
+    integer(c_int64_t), intent(in) :: x, y
+    integer,            intent(in) :: n
+    integer(c_int64_t), target :: a_w, a_rb, a_x, a_y, a_q, a_d
+    integer(c_int),     target :: a_t, a_in, a_out, a_n
+    type(c_ptr) :: fn
+    a_w = m%ptr; a_rb = m%row_bytes; a_t = m%gtype; a_in = m%n_in; a_out = m%n_out
+    a_x = x; a_y = y; a_n = n
+    if (n > 1) then
+      if (use_mmq .and. mod(m%n_in, 256) == 0 .and. any(m%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q8_0])) then
+        a_q = mmq_xq; a_d = mmq_xd               ! int8 X + dp4a kernels
+        call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
+                    [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
+        if (have_tc .and. use_tc) then         ! int8 tensor cores: 64 rows x 32 tokens per block
+          select case (m%gtype)
+          case (ggml_q4_k); fn = k_tc_q4k
+          case (ggml_q5_k); fn = k_tc_q5k
+          case (ggml_q6_k); fn = k_tc_q6k
+          case default;     fn = k_tc_q8_0
+          end select
+          call launch2(fn, (m%n_out + 63) / 64, (n + 31) / 32, 128, &
+                       [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_q), c_loc(a_d), &
+                        c_loc(a_y), c_loc(a_n)])
+          return
+        end if
+        select case (m%gtype)
+        case (ggml_q4_k); fn = k_mmq_q4k
+        case (ggml_q5_k); fn = k_mmq_q5k
+        case (ggml_q6_k); fn = k_mmq_q6k
+        case default;     fn = k_mmq_q8_0
+        end select
+        call launch2(fn, (m%n_out + 31) / 32, (n + 15) / 16, 256, &
+                     [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_q), c_loc(a_d), &
+                      c_loc(a_y), c_loc(a_n)])
+        return
+      end if
+      select case (m%gtype)
+      case (ggml_q4_k)       ! FP32: 32 rows x 16 tokens per block, X staged in shared memory
+        call launch2(k_matmul_q4k, (m%n_out + 31) / 32, (n + 15) / 16, 256, &
+                     [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y), c_loc(a_n)])
+        return
+      case (ggml_q6_k)
+        call launch2(k_matmul_q6k, (m%n_out + 31) / 32, (n + 15) / 16, 256, &
+                     [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y), c_loc(a_n)])
+        return
+      end select
+      call launch2(k_matmul, (m%n_out + 7) / 8, (n + 15) / 16, 256, &
+                   [c_loc(a_w), c_loc(a_rb), c_loc(a_t), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y), &
+                    c_loc(a_n)])
+      return
+    end if
+    select case (m%gtype)
+    case (ggml_q4_k)
+      call launch(k_matvec_q4k, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q6_k)
+      call launch(k_matvec_q6k, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q5_k)
+      call launch(k_matvec_q5k, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q8_0)
+      call launch(k_matvec_q8_0, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case default
+      call launch(k_matvec, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_t), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    end select
+  end subroutine g_matmul
+
+  subroutine launch2(fn, gx, gy, block, params)
+    type(c_ptr), intent(in) :: fn
+    integer,     intent(in) :: gx, gy, block
+    type(c_ptr), intent(in) :: params(:)
+    call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
+                              0_c_int, c_null_ptr, params, c_null_ptr), 'cuLaunchKernel')
+  end subroutine launch2
+
+  !> RMSNorm of n token columns of length dim.
+  subroutine g_rmsnorm(o, x, w, dim, eps, n)
+    integer(c_int64_t), intent(in) :: o, x, w
+    integer,  intent(in) :: dim, n
+    real(sp), intent(in) :: eps
+    integer(c_int64_t), target :: a_o, a_x, a_w
+    integer(c_int), target :: a_n
+    real(c_float),  target :: a_eps
+    a_o = o; a_x = x; a_w = w; a_n = dim; a_eps = eps
+    call launch(k_rmsnorm, n, 1024, [c_loc(a_o), c_loc(a_x), c_loc(a_w), c_loc(a_n), c_loc(a_eps)])
+  end subroutine g_rmsnorm
+
+  subroutine g_rmsnorm_heads(v, w, hd, nheads, eps)
+    integer(c_int64_t), intent(in) :: v, w
+    integer,  intent(in) :: hd, nheads
+    real(sp), intent(in) :: eps
+    integer(c_int64_t), target :: a_v, a_w
+    integer(c_int), target :: a_hd
+    real(c_float),  target :: a_eps
+    a_v = v; a_w = w; a_hd = hd; a_eps = eps
+    call launch(k_rmsnorm_heads, nheads, 128, [c_loc(a_v), c_loc(a_w), c_loc(a_hd), c_loc(a_eps)])
+  end subroutine g_rmsnorm_heads
+
+  subroutine g_add(y, x, n)
+    integer(c_int64_t), intent(in) :: y, x
+    integer, intent(in) :: n
+    integer(c_int64_t), target :: a_y, a_x
+    integer(c_int), target :: a_n
+    a_y = y; a_x = x; a_n = n
+    call launch(k_add, (n + 255) / 256, 256, [c_loc(a_y), c_loc(a_x), c_loc(a_n)])
+  end subroutine g_add
+
+  subroutine g_add_bias(y, b, n, ntok)
+    integer(c_int64_t), intent(in) :: y, b
+    integer, intent(in) :: n, ntok
+    integer(c_int64_t), target :: a_y, a_b
+    integer(c_int), target :: a_n, a_t
+    a_y = y; a_b = b; a_n = n; a_t = ntok
+    call launch(k_add_bias, (n * ntok + 255) / 256, 256, [c_loc(a_y), c_loc(a_b), c_loc(a_n), c_loc(a_t)])
+  end subroutine g_add_bias
+
+  subroutine g_swiglu(gt, u, n)
+    integer(c_int64_t), intent(in) :: gt, u
+    integer, intent(in) :: n
+    integer(c_int64_t), target :: a_g, a_u
+    integer(c_int), target :: a_n
+    a_g = gt; a_u = u; a_n = n
+    call launch(k_swiglu, (n + 255) / 256, 256, [c_loc(a_g), c_loc(a_u), c_loc(a_n)])
+  end subroutine g_swiglu
+
+  subroutine g_rope(v, hd, nheads, n_rot, pos0, theta, rope_type, ntok, ff)
+    integer(c_int64_t), intent(in) :: v, ff
+    integer,  intent(in) :: hd, nheads, n_rot, pos0, rope_type, ntok
+    real(sp), intent(in) :: theta
+    integer(c_int64_t), target :: a_v, a_ff
+    integer(c_int), target :: a_hd, a_nh, a_rot, a_pos, a_neox, a_nt
+    real(c_float),  target :: a_theta
+    a_ff = ff
+    a_v = v; a_hd = hd; a_nh = nheads; a_rot = n_rot; a_pos = pos0; a_theta = theta; a_nt = ntok
+    a_neox = merge(1, 0, rope_type == rope_neox)
+    call launch(k_rope, ((n_rot / 2) * nheads * ntok + 127) / 128, 128, &
+                [c_loc(a_v), c_loc(a_hd), c_loc(a_nh), c_loc(a_rot), c_loc(a_pos), c_loc(a_theta), &
+                 c_loc(a_neox), c_loc(a_nt), c_loc(a_ff)])
+  end subroutine g_rope
+
+  subroutine g_attention(q, kc, vc, att, o, hd, nh, nkv, n_pos0, max_seq, ntok)
+    integer(c_int64_t), intent(in) :: q, kc, vc, att, o
+    integer, intent(in) :: hd, nh, nkv, n_pos0, max_seq, ntok
+    integer(c_int64_t), target :: a_q, a_k, a_v, a_a, a_o
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_ms
+    a_q = q; a_k = kc; a_v = vc; a_a = att; a_o = o
+    a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_ms = max_seq
+    call launch2(k_attention, nh, ntok, 256, [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), c_loc(a_o), &
+                 c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_ms)])
+  end subroutine g_attention
+
+  ! ===================================================== layer forward =====
+
+  !> One decoder layer on the GPU for n consecutive tokens at positions
+  !> pos0 .. pos0+n-1; reads and updates columns 1..n of g%x in place.
+  subroutine gpu_layer_forward(cfg, g, l, pos0, n)
+    type(model_config_t), intent(in) :: cfg
+    type(gpu_model_t),    intent(in) :: g
+    integer, intent(in) :: l, pos0, n
+    integer :: hd, nh, nkv, kv_dim, q_dim
+    integer(c_int64_t) :: kslot, vslot
+
+    hd = cfg%head_dim; nh = cfg%n_heads; nkv = cfg%n_kv_heads
+    q_dim = hd * nh; kv_dim = hd * nkv
+    associate (d => g%layers(l))
+      ! K/V for all n tokens are written straight into consecutive cache slots
+      kslot = d%kcache + 4_c_int64_t * kv_dim * pos0
+      vslot = d%vcache + 4_c_int64_t * kv_dim * pos0
+
+      call g_rmsnorm(g%xb, g%x, d%attn_norm, cfg%dim, cfg%norm_eps, n)
+      call g_matmul(d%wq, g%xb, g%q, n)
+      call g_matmul(d%wk, g%xb, kslot, n)
+      call g_matmul(d%wv, g%xb, vslot, n)
+      if (cfg%has_qkv_bias) then
+        call g_add_bias(g%q,  d%bq, q_dim,  n)
+        call g_add_bias(kslot, d%bk, kv_dim, n)
+        call g_add_bias(vslot, d%bv, kv_dim, n)
+      end if
+      if (cfg%has_qk_norm) then
+        call g_rmsnorm_heads(g%q,   d%q_norm, hd, nh * n,  cfg%norm_eps)
+        call g_rmsnorm_heads(kslot, d%k_norm, hd, nkv * n, cfg%norm_eps)
+      end if
+      call g_rope(g%q,   hd, nh,  cfg%n_rot, pos0, cfg%rope_theta, cfg%rope_type, n, g%rope_ff)
+      call g_rope(kslot, hd, nkv, cfg%n_rot, pos0, cfg%rope_theta, cfg%rope_type, n, g%rope_ff)
+      call g_attention(g%q, d%kcache, d%vcache, g%att, g%att_out, hd, nh, nkv, pos0 + 1, cfg%max_seq, n)
+      call g_matmul(d%wo, g%att_out, g%xb2, n)
+      call g_add(g%x, g%xb2, cfg%dim * n)
+
+      call g_rmsnorm(g%xb, g%x, d%ffn_norm, cfg%dim, cfg%norm_eps, n)
+      call g_matmul(d%w_gate, g%xb, g%hb, n)
+      call g_matmul(d%w_up,   g%xb, g%hb2, n)
+      call g_swiglu(g%hb, g%hb2, cfg%hidden_dim * n)
+      call g_matmul(d%w_down, g%hb, g%xb2, n)
+      call g_add(g%x, g%xb2, cfg%dim * n)
+    end associate
+  end subroutine gpu_layer_forward
+
+  !> Context shift on the GPU layers: drop cache positions n_keep .. n_keep+d-1
+  !> (0-based), move positions n_keep+d .. n_past-1 down by d, and rotate the
+  !> moved keys by -d positions (RoPE is a rotation: R(p-d) = R(-d) R(p)).
+  subroutine gpu_kv_shift(cfg, g, n_keep, d, n_past)
+    type(model_config_t), intent(in) :: cfg
+    type(gpu_model_t),    intent(in) :: g
+    integer, intent(in) :: n_keep, d, n_past
+    integer :: l, kv_dim, p, m, n_move
+    integer(c_int64_t) :: slot
+
+    if (.not. g%active .or. d <= 0) return
+    kv_dim = cfg%head_dim * cfg%n_kv_heads
+    slot = 4_c_int64_t * kv_dim
+    n_move = n_past - n_keep - d
+    do l = g%first_layer, cfg%n_layers
+      associate (dl => g%layers(l))
+        ! copy in chunks of <= d positions so source and destination never overlap
+        p = 0
+        do while (p < n_move)
+          m = min(d, n_move - p)
+          call check(cuMemcpyDtoD(dl%kcache + slot * (n_keep + p), dl%kcache + slot * (n_keep + d + p), &
+                                  int(slot * m, c_size_t)), 'cuMemcpyDtoD')
+          call check(cuMemcpyDtoD(dl%vcache + slot * (n_keep + p), dl%vcache + slot * (n_keep + d + p), &
+                                  int(slot * m, c_size_t)), 'cuMemcpyDtoD')
+          p = p + m
+        end do
+        ! all moved heads at the same "position" -d: nheads = nkv * n_move, one token
+        if (n_move > 0) &
+          call g_rope(dl%kcache + slot * n_keep, cfg%head_dim, cfg%n_kv_heads * n_move, cfg%n_rot, -d, &
+                      cfg%rope_theta, cfg%rope_type, 1, g%rope_ff)
+      end associate
+    end do
+    call check(cuCtxSynchronize(), 'cuCtxSynchronize')
+  end subroutine gpu_kv_shift
+
+  !> Final norm + output projection for token column k; logits copied to host.
+  subroutine gpu_output(cfg, g, logits, k)
+    type(model_config_t), intent(in) :: cfg
+    type(gpu_model_t),    intent(in) :: g
+    real(sp), intent(inout) :: logits(:)
+    integer,  intent(in)    :: k
+    call g_rmsnorm(g%xb, gpu_column(g%x, cfg%dim, k), g%output_norm, cfg%dim, cfg%norm_eps, 1)
+    call g_matmul(g%output, g%xb, g%logits, 1)
+    call gpu_download_vec(logits, g%logits)
+  end subroutine gpu_output
+
+end module fortinfer_cuda

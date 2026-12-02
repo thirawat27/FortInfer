@@ -1,0 +1,791 @@
+!> Pure numerical kernels: half-precision decoding, GGML block dequantization,
+!> (quantized) matrix-vector products, RMSNorm, softmax, SwiGLU, RoPE and
+!> grouped-query attention.  Kernels are `pure` and express their parallel
+!> loops as `do concurrent` with explicit locality.  Because gfortran forbids
+!> OpenMP directives on DO CONCURRENT (and GCC's auto-parallelizer cannot prove
+!> the multi-loop K-quant bodies independent), `matvec` opens one OpenMP
+!> parallel region and hands each thread a contiguous slice of output rows; the
+!> slice itself is a `do concurrent` kernel.  Without -fopenmp the `!$` lines
+!> are comments and everything runs on one thread.
+module fortinfer_math
+  use fortinfer_types
+  !$ use omp_lib, only: omp_get_thread_num, omp_get_num_threads
+  implicit none
+  private
+
+  public :: u8, half_to_single, bf16_to_single, f16_bytes
+  public :: ggml_block_elems, ggml_block_bytes, ggml_type_supported, ggml_type_name
+  public :: dequant_block, dequant_row, qrow_dot
+  public :: matmul_w, matmul_f32_rows, matmul_q_rows
+  public :: matvec, matvec_f32, matvec_q, matvec_q8_0, matvec_q4_k, matvec_q6_k
+  public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu
+  public :: rope_apply, attention_gqa, argmax
+
+  integer, parameter :: qk_max = 256   !< largest GGML block (K-quants)
+
+contains
+
+  ! ------------------------------------------------------------------ bits --
+
+  !> Unsigned value (0..255) of a byte.
+  elemental integer(i32) function u8(b)
+    integer(i8), intent(in) :: b
+    u8 = iand(int(b, i32), 255_i32)
+  end function u8
+
+  !> IEEE-754 binary16 bit pattern (low 16 bits of h) to binary32.
+  elemental real(sp) function half_to_single(h)
+    integer(i32), intent(in) :: h
+    integer(i32) :: sgn, ex, man, bits
+
+    sgn = iand(h, 32768_i32)
+    ex  = iand(ishft(h, -10), 31_i32)
+    man = iand(h, 1023_i32)
+    if (ex == 0) then
+      ! zero or subnormal: value = man * 2^-24
+      half_to_single = real(man, sp) * 5.9604644775390625e-8_sp
+      if (sgn /= 0) half_to_single = -half_to_single
+      return
+    else if (ex == 31) then
+      bits = ior(2139095040_i32, ishft(man, 13))           ! inf / nan
+    else
+      bits = ior(ishft(ex + 112_i32, 23), ishft(man, 13))  ! rebias 15 -> 127
+    end if
+    if (sgn /= 0) bits = ibset(bits, 31)
+    half_to_single = transfer(bits, 1.0_sp)
+  end function half_to_single
+
+  !> bfloat16 bit pattern (low 16 bits of h) to binary32.
+  elemental real(sp) function bf16_to_single(h)
+    integer(i32), intent(in) :: h
+    bf16_to_single = transfer(ishft(iand(h, 65535_i32), 16), 1.0_sp)
+  end function bf16_to_single
+
+  !> Little-endian fp16 stored in two bytes.
+  elemental real(sp) function f16_bytes(lo, hi)
+    integer(i8), intent(in) :: lo, hi
+    f16_bytes = half_to_single(ior(u8(lo), ishft(u8(hi), 8)))
+  end function f16_bytes
+
+  ! ------------------------------------------------------- GGML type table --
+
+  pure integer function ggml_block_elems(gtype)
+    integer, intent(in) :: gtype
+    select case (gtype)
+    case (ggml_f32, ggml_f16, ggml_bf16)
+      ggml_block_elems = 1
+    case (ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, ggml_q8_0)
+      ggml_block_elems = 32
+    case (ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k)
+      ggml_block_elems = 256
+    case default
+      ggml_block_elems = 0
+    end select
+  end function ggml_block_elems
+
+  pure integer function ggml_block_bytes(gtype)
+    integer, intent(in) :: gtype
+    select case (gtype)
+    case (ggml_f32);  ggml_block_bytes = 4
+    case (ggml_f16);  ggml_block_bytes = 2
+    case (ggml_bf16); ggml_block_bytes = 2
+    case (ggml_q4_0); ggml_block_bytes = 18
+    case (ggml_q4_1); ggml_block_bytes = 20
+    case (ggml_q5_0); ggml_block_bytes = 22
+    case (ggml_q5_1); ggml_block_bytes = 24
+    case (ggml_q8_0); ggml_block_bytes = 34
+    case (ggml_q2_k); ggml_block_bytes = 84
+    case (ggml_q3_k); ggml_block_bytes = 110
+    case (ggml_q4_k); ggml_block_bytes = 144
+    case (ggml_q5_k); ggml_block_bytes = 176
+    case (ggml_q6_k); ggml_block_bytes = 210
+    case default;     ggml_block_bytes = 0
+    end select
+  end function ggml_block_bytes
+
+  pure logical function ggml_type_supported(gtype)
+    integer, intent(in) :: gtype
+    ggml_type_supported = ggml_block_elems(gtype) > 0
+  end function ggml_type_supported
+
+  pure function ggml_type_name(gtype) result(name)
+    integer, intent(in) :: gtype
+    character(len=:), allocatable :: name
+    select case (gtype)
+    case (ggml_f32);  name = 'F32'
+    case (ggml_f16);  name = 'F16'
+    case (ggml_bf16); name = 'BF16'
+    case (ggml_q4_0); name = 'Q4_0'
+    case (ggml_q4_1); name = 'Q4_1'
+    case (ggml_q5_0); name = 'Q5_0'
+    case (ggml_q5_1); name = 'Q5_1'
+    case (ggml_q8_0); name = 'Q8_0'
+    case (ggml_q2_k); name = 'Q2_K'
+    case (ggml_q3_k); name = 'Q3_K'
+    case (ggml_q4_k); name = 'Q4_K'
+    case (ggml_q5_k); name = 'Q5_K'
+    case (ggml_q6_k); name = 'Q6_K'
+    case default
+      block
+        character(len=12) :: buf
+        write (buf, '(i0)') gtype
+        name = 'type#' // trim(buf)
+      end block
+    end select
+  end function ggml_type_name
+
+  ! ------------------------------------------------------ dequantization ----
+
+  !> 6-bit scale/min pair j (0-based) packed in the 12-byte K-quant header.
+  pure subroutine scale_min_k4(j, sc, d, m)
+    integer,      intent(in)  :: j
+    integer(i32), intent(in)  :: sc(12)
+    integer(i32), intent(out) :: d, m
+    if (j < 4) then
+      d = iand(sc(j + 1), 63_i32)
+      m = iand(sc(j + 5), 63_i32)
+    else
+      d = ior(iand(sc(j + 5), 15_i32), ishft(ishft(sc(j - 3), -6), 4))
+      m = ior(ishft(sc(j + 5), -4),    ishft(ishft(sc(j + 1), -6), 4))
+    end if
+  end subroutine scale_min_k4
+
+  !> Dequantize one GGML block `blk` (block-sized types only) into `y`.
+  pure subroutine dequant_block(blk, gtype, y)
+    integer(i8), intent(in)  :: blk(:)
+    integer,     intent(in)  :: gtype
+    real(sp),    intent(out) :: y(:)
+    real(sp)     :: d, dmin, d1, d2, m1, m2
+    integer(i32) :: q, hh, qh, xh0, xh1, sc(12), s1, s2, mm1, mm2, u1, u2
+    integer(i32) :: a, b, h, q1, q2, q3, q4
+    integer      :: j, l, n, is, qo, yo, qlo, qho, sco, shift, part
+    integer(i32) :: s3(16), hm
+
+    select case (gtype)
+    case (ggml_q8_0)
+      d = f16_bytes(blk(1), blk(2))
+      y(1:32) = d * real(blk(3:34), sp)
+
+    case (ggml_q4_0)
+      d = f16_bytes(blk(1), blk(2))
+      do j = 1, 16
+        q = u8(blk(2 + j))
+        y(j)      = d * real(iand(q, 15_i32) - 8, sp)
+        y(j + 16) = d * real(ishft(q, -4) - 8, sp)
+      end do
+
+    case (ggml_q4_1)
+      d    = f16_bytes(blk(1), blk(2))
+      dmin = f16_bytes(blk(3), blk(4))
+      do j = 1, 16
+        q = u8(blk(4 + j))
+        y(j)      = d * real(iand(q, 15_i32), sp) + dmin
+        y(j + 16) = d * real(ishft(q, -4), sp) + dmin
+      end do
+
+    case (ggml_q5_0, ggml_q5_1)
+      d = f16_bytes(blk(1), blk(2))
+      if (gtype == ggml_q5_0) then
+        qo = 2; dmin = 0.0_sp
+      else
+        dmin = f16_bytes(blk(3), blk(4)); qo = 4
+      end if
+      qh = ior(ior(u8(blk(qo + 1)), ishft(u8(blk(qo + 2)), 8)), &
+               ior(ishft(u8(blk(qo + 3)), 16), ishft(u8(blk(qo + 4)), 24)))
+      do j = 0, 15
+        q   = u8(blk(qo + 5 + j))
+        xh0 = iand(ishft(ishft(qh, -j), 4), 16_i32)
+        xh1 = iand(ishft(qh, -(j + 12)), 16_i32)
+        if (gtype == ggml_q5_0) then
+          y(j + 1)  = d * real(ior(iand(q, 15_i32), xh0) - 16, sp)
+          y(j + 17) = d * real(ior(ishft(q, -4), xh1) - 16, sp)
+        else
+          y(j + 1)  = d * real(ior(iand(q, 15_i32), xh0), sp) + dmin
+          y(j + 17) = d * real(ior(ishft(q, -4), xh1), sp) + dmin
+        end if
+      end do
+
+    case (ggml_q2_k)
+      ! scales(16): low nibble scale, high nibble min | qs(64) | d | dmin
+      d    = f16_bytes(blk(81), blk(82))
+      dmin = f16_bytes(blk(83), blk(84))
+      yo = 0; is = 0
+      do n = 0, 1                       ! two halves of 128, 32 packed bytes each
+        do shift = 0, 6, 2
+          do part = 0, 1                ! 16 bytes per (shift, part) -> one scale
+            sco = u8(blk(is + 1)); is = is + 1
+            d1 = d * real(iand(sco, 15_i32), sp); m1 = dmin * real(ishft(sco, -4), sp)
+            do l = 1, 16
+              q = iand(ishft(u8(blk(16 + n * 32 + part * 16 + l)), -shift), 3_i32)
+              y(yo + l) = d1 * real(q, sp) - m1
+            end do
+            yo = yo + 16
+          end do
+        end do
+      end do
+
+    case (ggml_q3_k)
+      ! hmask(32) | qs(64) | scales(12, 16 x 6-bit) | d
+      d = f16_bytes(blk(109), blk(110))
+      do j = 0, 15
+        if (j < 8) then                 ! (merge would evaluate both bytes, one out of range)
+          s3(j + 1) = iand(u8(blk(97 + j)), 15_i32)
+        else
+          s3(j + 1) = ishft(u8(blk(89 + j)), -4)
+        end if
+        s3(j + 1) = ior(s3(j + 1), ishft(iand(ishft(u8(blk(97 + 8 + mod(j, 4))), -2 * (j / 4)), 3_i32), 4)) - 32
+      end do
+      yo = 0; is = 0; hm = 1
+      do n = 0, 1
+        do shift = 0, 6, 2
+          do part = 0, 1
+            d1 = d * real(s3(is + 1), sp); is = is + 1
+            do l = 1, 16
+              q = iand(ishft(u8(blk(32 + n * 32 + part * 16 + l)), -shift), 3_i32)
+              if (iand(u8(blk(part * 16 + l)), hm) == 0) q = q - 4
+              y(yo + l) = d1 * real(q, sp)
+            end do
+            yo = yo + 16
+          end do
+          hm = ishft(hm, 1)
+        end do
+      end do
+
+    case (ggml_q4_k)
+      d    = f16_bytes(blk(1), blk(2))
+      dmin = f16_bytes(blk(3), blk(4))
+      sc   = u8(blk(5:16))
+      qo = 16; yo = 0; is = 0
+      do n = 1, 4
+        call scale_min_k4(is,     sc, s1, mm1)
+        call scale_min_k4(is + 1, sc, s2, mm2)
+        d1 = d * real(s1, sp); m1 = dmin * real(mm1, sp)
+        d2 = d * real(s2, sp); m2 = dmin * real(mm2, sp)
+        do l = 1, 32
+          q = u8(blk(qo + l))
+          y(yo + l)      = d1 * real(iand(q, 15_i32), sp) - m1
+          y(yo + 32 + l) = d2 * real(ishft(q, -4), sp) - m2
+        end do
+        qo = qo + 32; yo = yo + 64; is = is + 2
+      end do
+
+    case (ggml_q5_k)
+      d    = f16_bytes(blk(1), blk(2))
+      dmin = f16_bytes(blk(3), blk(4))
+      sc   = u8(blk(5:16))
+      qo = 48; yo = 0; is = 0; u1 = 1; u2 = 2
+      do n = 1, 4
+        call scale_min_k4(is,     sc, s1, mm1)
+        call scale_min_k4(is + 1, sc, s2, mm2)
+        d1 = d * real(s1, sp); m1 = dmin * real(mm1, sp)
+        d2 = d * real(s2, sp); m2 = dmin * real(mm2, sp)
+        do l = 1, 32
+          q  = u8(blk(qo + l))
+          hh = u8(blk(16 + l))
+          a  = merge(16_i32, 0_i32, iand(hh, u1) /= 0)
+          b  = merge(16_i32, 0_i32, iand(hh, u2) /= 0)
+          y(yo + l)      = d1 * real(iand(q, 15_i32) + a, sp) - m1
+          y(yo + 32 + l) = d2 * real(ishft(q, -4) + b, sp) - m2
+        end do
+        qo = qo + 32; yo = yo + 64; is = is + 2
+        u1 = ishft(u1, 2); u2 = ishft(u2, 2)
+      end do
+
+    case (ggml_q6_k)
+      d = f16_bytes(blk(209), blk(210))
+      do n = 0, 1
+        qlo = n * 64; qho = 128 + n * 32; sco = 192 + n * 8; yo = n * 128
+        do l = 0, 31
+          is = l / 16
+          a = u8(blk(qlo + l + 1))
+          b = u8(blk(qlo + l + 33))
+          h = u8(blk(qho + l + 1))
+          q1 = ior(iand(a, 15_i32), ishft(iand(h, 3_i32), 4)) - 32
+          q2 = ior(iand(b, 15_i32), ishft(iand(ishft(h, -2), 3_i32), 4)) - 32
+          q3 = ior(ishft(a, -4),    ishft(iand(ishft(h, -4), 3_i32), 4)) - 32
+          q4 = ior(ishft(b, -4),    ishft(iand(ishft(h, -6), 3_i32), 4)) - 32
+          y(yo + l + 1)  = d * real(blk(sco + is + 1), sp) * real(q1, sp)
+          y(yo + l + 33) = d * real(blk(sco + is + 3), sp) * real(q2, sp)
+          y(yo + l + 65) = d * real(blk(sco + is + 5), sp) * real(q3, sp)
+          y(yo + l + 97) = d * real(blk(sco + is + 7), sp) * real(q4, sp)
+        end do
+      end do
+
+    case default
+      y = 0.0_sp
+    end select
+  end subroutine dequant_block
+
+  !> Dequantize a full GGML row of `n` elements (any supported type).
+  pure subroutine dequant_row(row, gtype, n, y)
+    integer(i8), intent(in)  :: row(:)
+    integer,     intent(in)  :: gtype, n
+    real(sp),    intent(out) :: y(n)
+    integer :: i, b, bs, bb
+
+    select case (gtype)
+    case (ggml_f32)
+      y = transfer(row(1:4 * n), y)
+    case (ggml_f16)
+      do i = 1, n
+        y(i) = f16_bytes(row(2 * i - 1), row(2 * i))
+      end do
+    case (ggml_bf16)
+      do i = 1, n
+        y(i) = bf16_to_single(ior(u8(row(2 * i - 1)), ishft(u8(row(2 * i)), 8)))
+      end do
+    case default
+      bs = ggml_block_elems(gtype); bb = ggml_block_bytes(gtype)
+      do b = 0, n / bs - 1
+        call dequant_block(row(b * bb + 1:(b + 1) * bb), gtype, y(b * bs + 1:(b + 1) * bs))
+      end do
+    end select
+  end subroutine dequant_row
+
+  !> Dot product of a quantized GGML row with a dense vector, dequantizing one
+  !> block at a time into a stack buffer (no full-row temporary).
+  pure function qrow_dot(row, gtype, n, x) result(acc)
+    integer(i8), intent(in) :: row(:)
+    integer,     intent(in) :: gtype, n
+    real(sp),    intent(in) :: x(n)
+    real(sp) :: acc
+    real(sp) :: tmp(qk_max)
+    integer  :: i, b, bs, bb, xo
+
+    acc = 0.0_sp
+    select case (gtype)
+    case (ggml_f16)
+      do i = 1, n
+        acc = acc + f16_bytes(row(2 * i - 1), row(2 * i)) * x(i)
+      end do
+    case (ggml_bf16)
+      do i = 1, n
+        acc = acc + bf16_to_single(ior(u8(row(2 * i - 1)), ishft(u8(row(2 * i)), 8))) * x(i)
+      end do
+    case default
+      bs = ggml_block_elems(gtype); bb = ggml_block_bytes(gtype)
+      do b = 0, n / bs - 1
+        call dequant_block(row(b * bb + 1:(b + 1) * bb), gtype, tmp(1:bs))
+        xo = b * bs
+        do i = 1, bs
+          acc = acc + tmp(i) * x(xo + i)
+        end do
+      end do
+    end select
+  end function qrow_dot
+
+  ! ---------------------------------------------------------- mat-vec -------
+
+  !> y = W x  for a weight of logical shape (n_in, n_out).
+  !> Rows are split into one contiguous slice per OpenMP thread.
+  subroutine matvec(w, x, y)
+    type(qmatrix_t), intent(in)  :: w
+    real(sp),        intent(in)  :: x(:)
+    real(sp),        intent(out) :: y(:)
+    real(sp), allocatable :: xs(:)
+    integer :: k, tid, nt, chunk, j0, j1
+
+    if (w%gtype == ggml_q4_k) then
+      allocate(xs(w%n_in / 32))
+      do k = 1, size(xs)
+        xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
+      end do
+    else
+      allocate(xs(0))
+    end if
+
+    !$omp parallel default(none) shared(w, x, y, xs) private(tid, nt, chunk, j0, j1)
+    tid = 0; nt = 1
+    !$ tid = omp_get_thread_num(); nt = omp_get_num_threads()
+    chunk = (w%n_out + nt - 1) / nt
+    j0 = tid * chunk + 1
+    j1 = min(w%n_out, j0 + chunk - 1)
+    if (j0 <= j1) call matvec_rows(w, x, xs, j0, j1, y(j0:j1))
+    !$omp end parallel
+  end subroutine matvec
+
+  !> Rows j0..j1 of W x, dispatched on the GGML type.
+  pure subroutine matvec_rows(w, x, xs, j0, j1, y)
+    type(qmatrix_t), intent(in)  :: w
+    real(sp),        intent(in)  :: x(:), xs(:)
+    integer,         intent(in)  :: j0, j1
+    real(sp),        intent(out) :: y(:)
+    select case (w%gtype)
+    case (ggml_f32)
+      call matvec_f32(w%f(:, j0:j1), x, y)
+    case (ggml_q8_0)
+      call matvec_q8_0(w%q(:, j0:j1), w%n_in, x, y)
+    case (ggml_q4_k)
+      call matvec_q4_k(w%q(:, j0:j1), w%n_in, x, xs, y)
+    case (ggml_q6_k)
+      call matvec_q6_k(w%q(:, j0:j1), w%n_in, x, y)
+    case default
+      call matvec_q(w%q(:, j0:j1), w%gtype, w%n_in, x, y)
+    end select
+  end subroutine matvec_rows
+
+  !> Dense column-major mat-vec: y(j) = sum_i w(i,j) x(i).  Each output is an
+  !> independent contiguous dot product, so columns are distributed across
+  !> threads and the inner loop is unit-stride SIMD.
+  pure subroutine matvec_f32(w, x, y)
+    real(sp), intent(in)  :: w(:,:), x(:)
+    real(sp), intent(out) :: y(:)
+    integer  :: i, j, n_in
+    real(sp) :: acc
+
+    n_in = size(w, 1)
+    do concurrent (j = 1:size(w, 2)) default(none) local(i, acc) shared(w, x, y, n_in)
+      acc = 0.0_sp
+      do i = 1, n_in
+        acc = acc + w(i, j) * x(i)
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_f32
+
+  !> Quantized mat-vec: column j of q is GGML row j (row_bytes bytes).
+  pure subroutine matvec_q(q, gtype, n_in, x, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: gtype, n_in
+    real(sp),    intent(in)  :: x(:)
+    real(sp),    intent(out) :: y(:)
+    integer :: j
+
+    do concurrent (j = 1:size(q, 2)) default(none) shared(q, gtype, n_in, x, y)
+      y(j) = qrow_dot(q(:, j), gtype, n_in, x)
+    end do
+  end subroutine matvec_q
+
+  ! Fused dequantize+dot kernels.  The loop bodies use scalars only (no block
+  ! buffer), which keeps them inside what GCC's loop auto-parallelizer can
+  ! prove independent; each output row j is one thread-private reduction.
+
+  !> Q8_0: 32 x int8 per block, one fp16 scale.
+  pure subroutine matvec_q8_0(q, n_in, x, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:)
+    real(sp),    intent(out) :: y(:)
+    integer  :: j, b, l, o, xo, nb
+    real(sp) :: acc, s
+
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, acc, s) shared(q, x, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 34; xo = b * 32
+        s = 0.0_sp
+        do l = 1, 32
+          s = s + real(q(o + 2 + l, j), sp) * x(xo + l)
+        end do
+        acc = acc + f16_bytes(q(o + 1, j), q(o + 2, j)) * s
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q8_0
+
+  !> Q4_K: 256-element super-blocks, 8 sub-blocks with 6-bit scale/min.
+  !> xs(k) = sum of x over 32-element group k (shared by all rows).
+  pure subroutine matvec_q4_k(q, n_in, x, xs, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:), xs(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, l, o, xo, nb, g
+    integer(i32) :: qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3
+    real(sp)     :: acc, d, dmin, s1, s2
+
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, l, o, xo, g, qq, sc_lo, sc_hi, mn_lo, mn_hi, a0, a1, a2, a3, acc, d, dmin, s1, s2) &
+        shared(q, x, xs, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 144
+        d    = f16_bytes(q(o + 1, j), q(o + 2, j))
+        dmin = f16_bytes(q(o + 3, j), q(o + 4, j))
+        do n = 0, 3
+          ! sub-blocks 2n and 2n+1: unpack their 6-bit scale/min
+          a0 = iand(int(q(o + 5 + 2 * n, j), i32), 255_i32)       ! sc[2n]
+          a1 = iand(int(q(o + 6 + 2 * n, j), i32), 255_i32)       ! sc[2n+1]
+          if (n < 2) then
+            a2 = iand(int(q(o + 9 + 2 * n, j), i32), 255_i32)     ! sc[2n+4]
+            a3 = iand(int(q(o + 10 + 2 * n, j), i32), 255_i32)    ! sc[2n+5]
+            sc_lo = iand(a0, 63_i32); mn_lo = iand(a2, 63_i32)
+            sc_hi = iand(a1, 63_i32); mn_hi = iand(a3, 63_i32)
+          else
+            ! j >= 4: d = (sc[j+4]&15) | ((sc[j-4]>>6)<<4); m = (sc[j+4]>>4) | ((sc[j]>>6)<<4)
+            qq = iand(int(q(o + 5 + 2 * n + 4, j), i32), 255_i32)  ! sc[2n+4]
+            sc_lo = ior(iand(qq, 15_i32), ishft(ishft(iand(int(q(o + 5 + 2 * n - 4, j), i32), 255_i32), -6), 4))
+            mn_lo = ior(ishft(qq, -4), ishft(ishft(a0, -6), 4))
+            qq = iand(int(q(o + 6 + 2 * n + 4, j), i32), 255_i32)  ! sc[2n+5]
+            sc_hi = ior(iand(qq, 15_i32), ishft(ishft(iand(int(q(o + 6 + 2 * n - 4, j), i32), 255_i32), -6), 4))
+            mn_hi = ior(ishft(qq, -4), ishft(ishft(a1, -6), 4))
+          end if
+          xo = b * 256 + n * 64
+          g  = b * 8 + 2 * n + 1
+          s1 = 0.0_sp; s2 = 0.0_sp
+          do l = 1, 32
+            qq = iand(int(q(o + 16 + n * 32 + l, j), i32), 255_i32)
+            s1 = s1 + real(iand(qq, 15_i32), sp) * x(xo + l)
+            s2 = s2 + real(ishft(qq, -4), sp) * x(xo + 32 + l)
+          end do
+          acc = acc + d * (real(sc_lo, sp) * s1 + real(sc_hi, sp) * s2) &
+                    - dmin * (real(mn_lo, sp) * xs(g) + real(mn_hi, sp) * xs(g + 1))
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q4_k
+
+  !> Q6_K: 256-element super-blocks, 4+2 bit quants, 16 int8 sub-scales.
+  pure subroutine matvec_q6_k(q, n_in, x, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: x(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, l, o, xo, nb, hf, qlo, qho, sco, ll
+    integer(i32) :: a, c, h
+    real(sp)     :: acc, d, s1, s2, s3, s4
+
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, l, o, xo, hf, qlo, qho, sco, ll, a, c, h, acc, d, s1, s2, s3, s4) &
+        shared(q, x, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 210
+        d = f16_bytes(q(o + 209, j), q(o + 210, j))
+        do n = 0, 1
+          qlo = o + n * 64; qho = o + 128 + n * 32; sco = o + 192 + n * 8
+          xo  = b * 256 + n * 128
+          do hf = 0, 1
+            s1 = 0.0_sp; s2 = 0.0_sp; s3 = 0.0_sp; s4 = 0.0_sp
+            do l = 0, 15
+              ll = hf * 16 + l
+              a = iand(int(q(qlo + ll + 1, j), i32), 255_i32)
+              c = iand(int(q(qlo + ll + 33, j), i32), 255_i32)
+              h = iand(int(q(qho + ll + 1, j), i32), 255_i32)
+              s1 = s1 + real(ior(iand(a, 15_i32), ishft(iand(h, 3_i32), 4)) - 32, sp) * x(xo + ll + 1)
+              s2 = s2 + real(ior(iand(c, 15_i32), ishft(iand(ishft(h, -2), 3_i32), 4)) - 32, sp) * x(xo + ll + 33)
+              s3 = s3 + real(ior(ishft(a, -4), ishft(iand(ishft(h, -4), 3_i32), 4)) - 32, sp) * x(xo + ll + 65)
+              s4 = s4 + real(ior(ishft(c, -4), ishft(iand(ishft(h, -6), 3_i32), 4)) - 32, sp) * x(xo + ll + 97)
+            end do
+            acc = acc + d * (real(q(sco + hf + 1, j), sp) * s1 + real(q(sco + hf + 3, j), sp) * s2 + &
+                             real(q(sco + hf + 5, j), sp) * s3 + real(q(sco + hf + 7, j), sp) * s4)
+          end do
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q6_k
+
+  ! --------------------------------------------------- batched mat-mul -----
+
+  !> Y(:, t) = W X(:, t) for t = 1..T (prompt prefill).  Each weight row is
+  !> dequantized once per 32-token tile instead of once per token, so the
+  !> memory traffic for W is divided by up to 32.  Rows are split across
+  !> OpenMP threads exactly like `matvec`.
+  subroutine matmul_w(w, x, y)
+    type(qmatrix_t), intent(in)    :: w
+    real(sp),        intent(in)    :: x(:,:)      !< (n_in, T)
+    real(sp),        intent(inout) :: y(:,:)      !< (n_out, T)
+    integer :: tid, nt, chunk, j0, j1
+
+    if (size(x, 2) == 1) then
+      call matvec(w, x(:, 1), y(:, 1))
+      return
+    end if
+    !$omp parallel default(none) shared(w, x, y) private(tid, nt, chunk, j0, j1)
+    tid = 0; nt = 1
+    !$ tid = omp_get_thread_num(); nt = omp_get_num_threads()
+    chunk = (w%n_out + nt - 1) / nt
+    j0 = tid * chunk + 1
+    j1 = min(w%n_out, j0 + chunk - 1)
+    if (j0 <= j1) then
+      if (w%gtype == ggml_f32) then
+        call matmul_f32_rows(w%f(:, j0:j1), x, y(j0:j1, :))
+      else
+        call matmul_q_rows(w%q(:, j0:j1), w%gtype, w%n_in, x, y(j0:j1, :))
+      end if
+    end if
+    !$omp end parallel
+  end subroutine matmul_w
+
+  pure subroutine matmul_f32_rows(w, x, y)
+    real(sp), intent(in)    :: w(:,:), x(:,:)
+    real(sp), intent(inout) :: y(:,:)
+    integer  :: j, t, i, n_in, n_tok
+    real(sp) :: acc
+
+    n_in = size(w, 1); n_tok = size(x, 2)
+    do concurrent (j = 1:size(w, 2)) default(none) local(t, i, acc) shared(w, x, y, n_in, n_tok)
+      do t = 1, n_tok
+        acc = 0.0_sp
+        do i = 1, n_in
+          acc = acc + w(i, j) * x(i, t)
+        end do
+        y(j, t) = acc
+      end do
+    end do
+  end subroutine matmul_f32_rows
+
+  !> Quantized rows (GGML blocks) times a token tile.  Per row: walk the
+  !> blocks, dequantize each into a 256-float stack buffer once, and apply it to
+  !> up to `tile` tokens held in a fixed-size accumulator.
+  pure subroutine matmul_q_rows(q, gtype, n_in, x, y)
+    integer(i8), intent(in)    :: q(:,:)
+    integer,     intent(in)    :: gtype, n_in
+    real(sp),    intent(in)    :: x(:,:)
+    real(sp),    intent(inout) :: y(:,:)
+    integer, parameter :: tile = 32
+    real(sp) :: tmp(qk_max), acc(tile)
+    integer  :: j, t0, nt, t, b, i, bs, bb, nb, xo, n_tok
+
+    n_tok = size(x, 2)
+    bs = ggml_block_elems(gtype); bb = ggml_block_bytes(gtype)
+    if (bs == 1) then              ! F16 / BF16: decode in 32-element chunks
+      bs = 32; bb = 64
+    end if
+    nb = n_in / bs
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(tmp, acc, t0, nt, t, b, i, xo) shared(q, x, y, gtype, n_tok, bs, bb, nb)
+      do t0 = 1, n_tok, tile
+        nt = min(tile, n_tok - t0 + 1)
+        acc(1:nt) = 0.0_sp
+        do b = 0, nb - 1
+          call dequant_row(q(b * bb + 1:(b + 1) * bb, j), gtype, bs, tmp(1:bs))
+          xo = b * bs
+          do t = 1, nt
+            do i = 1, bs
+              acc(t) = acc(t) + tmp(i) * x(xo + i, t0 + t - 1)
+            end do
+          end do
+        end do
+        y(j, t0:t0 + nt - 1) = acc(1:nt)
+      end do
+    end do
+  end subroutine matmul_q_rows
+
+  ! ------------------------------------------------------ normalization -----
+
+  !> o = w * x / sqrt(mean(x^2) + eps)
+  pure subroutine rmsnorm(o, x, w, eps)
+    real(sp), intent(out) :: o(:)
+    real(sp), intent(in)  :: x(:), w(:), eps
+    real(sp) :: ss
+    ss = sum(x * x) / real(size(x), sp)
+    o  = w * (x * (1.0_sp / sqrt(ss + eps)))
+  end subroutine rmsnorm
+
+  !> In-place RMSNorm of every head vector v(:,h) with shared weight w(head_dim).
+  pure subroutine rmsnorm_heads(v, w, head_dim, n_heads, eps)
+    integer,  intent(in)    :: head_dim, n_heads
+    real(sp), intent(inout) :: v(head_dim, n_heads)
+    real(sp), intent(in)    :: w(head_dim), eps
+    integer  :: h
+    real(sp) :: ss
+    do concurrent (h = 1:n_heads) default(none) local(ss) shared(v, w, eps, head_dim)
+      ss = sum(v(:, h) * v(:, h)) / real(head_dim, sp)
+      v(:, h) = w * (v(:, h) * (1.0_sp / sqrt(ss + eps)))
+    end do
+  end subroutine rmsnorm_heads
+
+  !> Numerically stable in-place softmax.
+  pure subroutine softmax(x)
+    real(sp), intent(inout) :: x(:)
+    real(sp) :: mx
+    if (size(x) == 0) return
+    mx = maxval(x)
+    x  = exp(x - mx)
+    x  = x / sum(x)
+  end subroutine softmax
+
+  elemental real(sp) function silu(x)
+    real(sp), intent(in) :: x
+    silu = x / (1.0_sp + exp(-x))
+  end function silu
+
+  !> SwiGLU gate: g <- silu(g) * u
+  elemental subroutine swiglu(g, u)
+    real(sp), intent(inout) :: g
+    real(sp), intent(in)    :: u
+    g = silu(g) * u
+  end subroutine swiglu
+
+  ! ------------------------------------------------------------- RoPE -------
+
+  !> Rotate the first n_rot dims of every head of v(head_dim, n_heads) for
+  !> absolute position `pos` (0-based).  `rope_type` selects the pairing:
+  !> rope_norm (2i, 2i+1) or rope_neox (i, i + n_rot/2).
+  !> freq_factors (n_rot/2, optional, Llama-3.1 `rope_freqs.weight`) divide
+  !> each rotation frequency, as in llama.cpp.
+  pure subroutine rope_apply(v, head_dim, n_heads, n_rot, pos, theta, rope_type, freq_factors)
+    integer,  intent(in)    :: head_dim, n_heads, n_rot, pos, rope_type
+    real(sp), intent(inout) :: v(head_dim, n_heads)
+    real(sp), intent(in)    :: theta
+    real(sp), intent(in), optional :: freq_factors(:)
+    integer  :: i, h, i0, i1, half
+    real(dp) :: ang
+    real(sp) :: c, s, a, b
+
+    half = n_rot / 2
+    do i = 0, half - 1
+      ang = real(pos, dp) * real(theta, dp)**(-2.0_dp * real(i, dp) / real(n_rot, dp))
+      if (present(freq_factors)) ang = ang / real(freq_factors(i + 1), dp)
+      c = real(cos(ang), sp); s = real(sin(ang), sp)
+      if (rope_type == rope_neox) then
+        i0 = i + 1; i1 = i + 1 + half
+      else
+        i0 = 2 * i + 1; i1 = 2 * i + 2
+      end if
+      do h = 1, n_heads
+        a = v(i0, h); b = v(i1, h)
+        v(i0, h) = a * c - b * s
+        v(i1, h) = a * s + b * c
+      end do
+    end do
+  end subroutine rope_apply
+
+  ! -------------------------------------------------------- attention -------
+
+  !> Causal grouped-query attention for one query position.
+  !>   q(head_dim, n_heads), kc/vc(head_dim, n_kv_heads, max_seq) for one layer,
+  !>   n_pos = number of cached positions (including the current one).
+  !> Query head h reads KV head (h-1)/(n_heads/n_kv_heads)+1.  Heads run in
+  !> parallel; each owns column h of `att` and `o`, so there is no sharing.
+  pure subroutine attention_gqa(q, kc, vc, head_dim, n_heads, n_kv_heads, max_seq, n_pos, att, o)
+    integer,  intent(in)    :: head_dim, n_heads, n_kv_heads, max_seq, n_pos
+    real(sp), intent(in)    :: q(head_dim, n_heads)
+    real(sp), intent(in)    :: kc(head_dim, n_kv_heads, max_seq), vc(head_dim, n_kv_heads, max_seq)
+    real(sp), intent(inout) :: att(max_seq, n_heads)
+    real(sp), intent(out)   :: o(head_dim, n_heads)
+    integer  :: h, g, t, kv_mul
+    real(sp) :: scale, mx, ssum
+
+    kv_mul = n_heads / n_kv_heads
+    scale  = 1.0_sp / sqrt(real(head_dim, sp))
+    do concurrent (h = 1:n_heads) default(none) local(g, t, mx, ssum) &
+        shared(q, kc, vc, att, o, kv_mul, scale, n_pos)
+      g = (h - 1) / kv_mul + 1
+      do t = 1, n_pos
+        att(t, h) = sum(q(:, h) * kc(:, g, t)) * scale
+      end do
+      mx = maxval(att(1:n_pos, h))
+      att(1:n_pos, h) = exp(att(1:n_pos, h) - mx)
+      ssum = sum(att(1:n_pos, h))
+      att(1:n_pos, h) = att(1:n_pos, h) / ssum
+      o(:, h) = 0.0_sp
+      do t = 1, n_pos
+        o(:, h) = o(:, h) + att(t, h) * vc(:, g, t)
+      end do
+    end do
+  end subroutine attention_gqa
+
+  !> 1-based index of the largest element.
+  pure integer function argmax(x)
+    real(sp), intent(in) :: x(:)
+    argmax = maxloc(x, dim=1)
+  end function argmax
+
+end module fortinfer_math

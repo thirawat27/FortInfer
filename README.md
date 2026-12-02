@@ -1,0 +1,176 @@
+# FortInfer
+
+An LLM inference engine written in **Fortran 2023**. You get one static binary with
+no external dependencies. It runs GGUF models (llama, qwen2, qwen3) on the CPU with
+OpenMP and can offload layers to an NVIDIA GPU through the CUDA driver API. The
+CUDA driver is loaded at run time, so it is not needed when you link.
+
+```
+fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl -1
+```
+
+## Features
+
+- **Models:** `llama`, `qwen2` (QKV bias) and `qwen3` (q/k RMSNorm, decoupled head_dim)
+  architectures. All use RMSNorm, RoPE (NORM and NEOX; Llama-3.1 `rope_freqs`;
+  linear `rope.scaling`), GQA with a KV cache, and SwiGLU. Embeddings can be
+  tied or separate.
+- **Weights:** stay quantized in their GGML block form. Supported types are F32,
+  F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K.
+  IQ* types are not supported.
+- **Tokenizers:**
+  - SentencePiece (llama/SPM).
+  - Byte-level BPE, using Unicode `\p{L}`, `\p{N}` and `\p{P}` tables generated
+    from Unicode 15. Pre-tokenizers: Llama-3 / Qwen2 / DeepSeek, plain GPT-2
+    (gpt-2, mpt, olmo), StarCoder-style digit split (starcoder, refact,
+    command-r, smollm) and Falcon.
+  - All match the llama.cpp reference tokenizations: 602 of 602 across 13
+    vocabularies (qwen2, qwen35, llama-spm, llama-bpe, deepseek-llm,
+    deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
+    BERT (WPM) and Gemma-4 vocabularies are rejected with a clear error.
+- **Chat templates:** detected from `tokenizer.chat_template`. Supported formats are
+  ChatML (Qwen), Llama-3, Llama-2/Mistral `[INST]`, Zephyr (TinyLlama) and Gemma.
+  Interactive multi-turn mode (`-i`) keeps earlier turns in the KV cache. When
+  the context (`-c`) is full it shifts like llama.cpp: it keeps the system
+  message (at least 4 tokens), drops the oldest half of the rest, and re-rotates
+  the cached keys, so the chat continues without recomputation.
+- **CPU:** `pure`/`elemental` kernels with `do concurrent`. Mat-vec and mat-mul
+  rows are split across OpenMP threads, and K-quant kernels are fused
+  (dequantize and dot in one pass).
+- **GPU (NVIDIA, `-ngl`):** works like llama.cpp. It offloads the last N layers,
+  or every layer plus the output head with `-ngl -1`, and caps the layer count to
+  the free VRAM.
+  - Decode uses specialised mat-vec kernels (Q8_0, Q4_K, Q5_K, Q6_K).
+  - Prefill uses int8 mat-mul in the MMQ style (Q8_0, Q4_K, Q5_K, Q6_K): tensor
+    cores (`mma.sync` m16n8k16 s8) on sm_80+ (Ampere/Ada/Hopper), `dp4a` on
+    older GPUs. Both PTX images are embedded; the right one is picked at run time.
+- **Batched prefill:** each prompt chunk goes through one mat-mul per weight,
+  on both CPU and GPU (`--batch`, default 64).
+- **C API:** `fortinfer_create`, `fortinfer_generate` and `fortinfer_destroy`
+  (`bind(C)`).
+
+## Build
+
+Requirements: **gfortran ≥ 14** (use `-std=f2018` with older versions).
+
+Windows (PowerShell):
+
+```powershell
+./build.ps1            # release: build/release/fortinfer.exe
+./build.ps1 -Test      # release + unit tests (GPU tests run when a GPU is present)
+./build.ps1 -Debug     # -O0 -g -fcheck=all
+./build.ps1 -Ptx       # rebuild the GPU kernels after editing gpu/kernels.cu
+```
+
+With fpm (not required):
+
+```
+fpm build --profile release --compiler gfortran \
+  --flag "-std=f2023 -O3 -march=native -ffast-math -funroll-loops -fopenmp -static -D_WIN32" \
+  --link-flag "-lshell32"
+```
+
+On Linux, drop `-D_WIN32` and `-lshell32`. The GPU backend then uses `dlopen`, so
+link with `-ldl` if your glibc is older.
+
+**GPU:** you only need an NVIDIA driver to run. The PTX is already embedded in
+`src/fortinfer_cuda_ptx.f90`. CUDA Toolkit and MSVC are needed only to rebuild
+the kernels (`build.ps1 -Ptx`).
+
+## Usage
+
+```
+fortinfer -m model.gguf [-p prompt] [options]
+  -m, --model PATH     GGUF model
+  -p, --prompt TEXT    prompt text (UTF-8, Thai/CJK ok on Windows)
+  -f, --file PATH      read the prompt from a file
+  -n, --n-predict N    max new tokens (default 128)
+  -c, --ctx N          context length / KV cache size (default 2048)
+  -t, --temp T         temperature, 0 = greedy (default 0.8)
+      --top-p P        nucleus sampling (default 0.9)
+      --top-k K        top-k sampling, 0 = off (default 40)
+  -ngl, --gpu-layers N offload the last N layers to the GPU (-1 = all + output head)
+  -b, --batch N        prompt tokens per prefill pass (default 64, 1 = off)
+      --no-tc          GPU prefill with dp4a instead of int8 tensor cores
+      --no-mmq         GPU prefill in FP32 instead of int8 (tensor cores / dp4a)
+  -s, --seed S         RNG seed
+      --chat           wrap the prompt in the model's chat template
+      --system TEXT    system message for --chat
+  -i, --interactive    multi-turn chat on stdin, KV cache kept between turns
+                       (-p = first message; /reset, /exit)
+      --no-shift       with -i: start over when the context is full
+                       instead of a context shift
+      --info           print model hyper-parameters
+      --tokenize       print prompt token ids and exit
+      --no-bos         with --tokenize: no BOS, no special-token parsing
+```
+
+Examples:
+
+```powershell
+# CPU, greedy
+./build/release/fortinfer.exe -m model.gguf -p "Hello" -t 0
+# Everything on the GPU, chat mode
+./build/release/fortinfer.exe -m model.gguf -p "เขียนกลอนสั้นเกี่ยวกับฝน" --chat -ngl -1
+# Multi-turn chat: each turn only prefills the new message
+./build/release/fortinfer.exe -m model.gguf -i -ngl -1 --system "ตอบเป็นภาษาไทย"
+# Half of the layers on the GPU (for small VRAM)
+./build/release/fortinfer.exe -m model.gguf -p "Hello" -ngl 18
+```
+
+The program writes the generated text to stdout, and `[backend]`, `[prompt]` and
+`[decode]` statistics to stderr.
+
+## Performance
+
+Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB), greedy:
+
+| Model | Backend | Prompt (460 tok) | Decode |
+|---|---|---|---|
+| Typhoon 2.5 4B Q4_K_M (qwen3) | CPU | 34 tok/s | 7.7 tok/s |
+| | GPU `-ngl -1`, tensor cores | 546 tok/s | 38–46 tok/s |
+| | GPU `-ngl -1`, `--no-tc` (dp4a) | 310 tok/s | |
+| Qwen3-0.6B Q8_0 | CPU | 107 tok/s | 32 tok/s |
+| | GPU `-ngl -1`, tensor cores | 2017 tok/s | 98–126 tok/s |
+| | GPU `-ngl -1`, `--no-tc` (dp4a) | 1260 tok/s | |
+
+Decode speed varies between runs on the laptop GPU (clocks/power); prefill
+modes produce identical greedy output.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full measurements.
+
+## Layout
+
+```
+app/main.f90                 CLI
+src/fortinfer_types.f90      kinds, GGML type ids, config / weights / state
+src/fortinfer_math.f90       pure kernels: dequant, mat-vec/mat-mul, norms, RoPE, attention
+src/fortinfer_loader.f90     GGUF parser
+src/fortinfer_tokenizer.f90  SPM + byte-level BPE
+src/fortinfer_transformer.f90 forward (1 token) / forward_batch (prefill)
+src/fortinfer_sampler.f90    temperature, top-k, top-p
+src/fortinfer_cuda.F90       CUDA driver API backend (runtime-loaded)
+src/fortinfer_cuda_ptx.f90   GENERATED: embedded PTX
+src/fortinfer_capi.f90       engine + C API
+src/fortinfer_os.F90         UTF-8 command line on Windows
+gpu/kernels.cu               CUDA kernels (compiled to PTX)
+tools/embed_ptx.f90          PTX -> Fortran module
+test/test_math.f90           unit tests (CPU kernels; GPU vs CPU when available)
+docs/ARCHITECTURE.md         design, measurements, known limitations
+```
+
+## Limitations
+
+- Supported architectures are llama, qwen2 and qwen3. Gemma, Phi, MoE and
+  multimodal models are not.
+- IQ* quantization types are not supported.
+- RoPE YaRN / LongRoPE scaling is not implemented (linear scaling is).
+- Context shift forgets the dropped turns; there is no summarisation.
+  Without `-i`, generation stops at the context end.
+- The GPU backend is NVIDIA only (CUDA driver API). AMD and Intel GPUs fall back
+  to the CPU.
+- One engine per process; a C handle is not thread-safe.
+
+## License
+
+MIT

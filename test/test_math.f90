@@ -1,0 +1,464 @@
+!> Unit tests for the numerical kernels in fortinfer_math.
+program test_math
+  use fortinfer_types
+  use fortinfer_math
+  use fortinfer_sampler, only: sort_desc
+  use fortinfer_cuda, only: gpu_init, gpu_matmul_host, gpu_set_mmq, gpu_set_tc, gpu_has_tc, &
+                            gpu_model_t, gpu_alloc, gpu_upload_vec, gpu_download_vec, gpu_kv_shift
+  use fortinfer_transformer, only: kv_shift
+  implicit none
+
+  integer :: failures = 0
+
+  call test_half()
+  call test_matvec()
+  call test_quant_q8_0()
+  call test_quant_q4_0()
+  call test_quant_q2_q3_k()
+  call test_fused_kernels()
+  call test_matmul()
+  call test_rmsnorm()
+  call test_softmax()
+  call test_silu()
+  call test_rope()
+  call test_attention()
+  call test_sort()
+  call test_gpu_kernels()
+  call test_kv_shift()
+
+  if (failures > 0) then
+    print '(i0,a)', failures, ' test(s) FAILED'
+    error stop 1
+  end if
+  print '(a)', 'all math tests passed'
+
+contains
+
+  subroutine check(name, cond)
+    character(len=*), intent(in) :: name
+    logical, intent(in) :: cond
+    if (cond) then
+      print '(a)', '  PASS  ' // name
+    else
+      print '(a)', '  FAIL  ' // name
+      failures = failures + 1
+    end if
+  end subroutine check
+
+  logical function close_to(a, b, tol)
+    real(sp), intent(in) :: a, b, tol
+    close_to = abs(a - b) <= tol * max(1.0_sp, abs(b))
+  end function close_to
+
+  subroutine test_half()
+    call check('fp16 1.0',       half_to_single(15360) == 1.0_sp)          ! 0x3C00
+    call check('fp16 -2.0',      half_to_single(49152) == -2.0_sp)         ! 0xC000
+    call check('fp16 65504',     half_to_single(31743) == 65504.0_sp)      ! 0x7BFF
+    call check('fp16 0.5',       half_to_single(14336) == 0.5_sp)          ! 0x3800
+    call check('fp16 subnormal', close_to(half_to_single(1), 5.9604645e-8_sp, 1e-6_sp))
+    call check('fp16 zero',      half_to_single(0) == 0.0_sp)
+    call check('bf16 1.0',       bf16_to_single(16256) == 1.0_sp)          ! 0x3F80
+    call check('bf16 -3.0',      bf16_to_single(49216) == -3.0_sp)         ! 0xC040
+  end subroutine test_half
+
+  subroutine test_matvec()
+    real(sp) :: w(37, 11), x(37), y(11), ref(11)
+    type(qmatrix_t) :: m
+    call random_number(w); call random_number(x)
+    w = w - 0.5_sp
+    ref = matmul(transpose(w), x)
+    call matvec_f32(w, x, y)
+    call check('matvec_f32 vs matmul', maxval(abs(y - ref)) < 1e-4_sp)
+    m%gtype = ggml_f32; m%n_in = 37; m%n_out = 11; m%f = w
+    y = 0
+    call matvec(m, x, y)
+    call check('matvec(qmatrix f32)', maxval(abs(y - ref)) < 1e-4_sp)
+  end subroutine test_matvec
+
+  !> Build a Q8_0 block by hand and check dequant + quantized dot.
+  subroutine test_quant_q8_0()
+    integer(i8) :: blk(34)
+    real(sp) :: y(32), x(32), ref
+    integer :: j
+    blk(1) = int(0, i8); blk(2) = int(56, i8)       ! fp16 0x3800 = 0.5
+    do j = 1, 32
+      blk(2 + j) = int(j - 16, i8)
+    end do
+    call dequant_block(blk, ggml_q8_0, y)
+    call check('q8_0 dequant', all([(y(j) == 0.5_sp * real(j - 16, sp), j = 1, 32)]))
+    x = 1.0_sp
+    ref = sum(y)
+    call check('q8_0 row dot', close_to(qrow_dot(blk, ggml_q8_0, 32, x), ref, 1e-6_sp))
+  end subroutine test_quant_q8_0
+
+  subroutine test_quant_q4_0()
+    integer(i8) :: blk(18)
+    real(sp) :: y(32)
+    integer :: j
+    blk(1) = int(0, i8); blk(2) = int(60, i8)       ! fp16 0x3C00 = 1.0
+    do j = 1, 16
+      blk(2 + j) = int(ior(mod(j - 1, 16), ishft(15 - mod(j - 1, 16), 4)), i8)
+    end do
+    call dequant_block(blk, ggml_q4_0, y)
+    call check('q4_0 low nibbles',  all([(y(j) == real(j - 1 - 8, sp), j = 1, 16)]))
+    call check('q4_0 high nibbles', all([(y(16 + j) == real(15 - (j - 1) - 8, sp), j = 1, 16)]))
+  end subroutine test_quant_q4_0
+
+  !> Hand-built Q2_K / Q3_K blocks: one 2-bit plane per 32 outputs.
+  subroutine test_quant_q2_q3_k()
+    integer(i8) :: b2(84), b3(110)
+    real(sp) :: y(256)
+    b2 = 0_i8
+    b2(1:16) = int(33, i8)                        ! 0x21: scale 1, min 2
+    b2(17) = int(-28, i8)                         ! 0xE4: planes 0,1,2,3 = 0,1,2,3
+    b2(81) = 0_i8; b2(82) = int(60, i8)           ! d = 1.0
+    b2(83) = 0_i8; b2(84) = int(56, i8)           ! dmin = 0.5
+    call dequant_block(b2, ggml_q2_k, y)
+    call check('q2_k planes', all(y([1, 33, 65, 97]) == [-1.0_sp, 0.0_sp, 1.0_sp, 2.0_sp]) .and. y(2) == -1.0_sp)
+
+    b3 = 0_i8
+    b3(1:32) = -1_i8                              ! hmask: high bit set -> no -4
+    b3(1) = int(-2, i8)                           ! ... except plane 0 of byte 0
+    b3(33) = int(-28, i8)                         ! 0xE4
+    b3(97:104) = int(17, i8)                      ! low nibbles 1
+    b3(105:108) = int(-86, i8)                    ! 0xAA: high bits 2 -> scale 33 - 32 = 1
+    b3(109) = 0_i8; b3(110) = int(60, i8)         ! d = 1.0
+    call dequant_block(b3, ggml_q3_k, y)
+    call check('q3_k planes + hmask', all(y([1, 33, 65, 97]) == [-4.0_sp, 1.0_sp, 2.0_sp, 3.0_sp]) .and. y(2) == 0.0_sp)
+  end subroutine test_quant_q2_q3_k
+
+  !> GPU kernels (mat-vec, dp4a and FP32 mat-mul) against the CPU path for
+  !> every weight type.  Skipped when no CUDA driver / device is present.
+  subroutine test_gpu_kernels()
+    integer, parameter :: n_out = 45, n_tok = 37
+    integer, parameter :: types(12) = [ggml_f32, ggml_f16, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, &
+                                       ggml_q8_0, ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k]
+    integer, parameter :: sizes(2) = [512, 2304]
+    type(qmatrix_t) :: m
+    real(sp), allocatable :: x(:,:), y(:,:), ref(:,:), r(:)
+    logical :: ok
+    character(len=:), allocatable :: msg
+    integer :: k, t, gt, n_in, si, mode
+    real(sp) :: err, tol
+    character(len=8) :: tag
+    character(len=12), parameter :: modes(4) = ['mat-vec     ', 'mat-mul dp4a', 'mat-mul fp32', 'mat-mul tc  ']
+
+    call gpu_init(ok, msg)
+    if (.not. ok) then
+      print '(a)', '  SKIP  GPU kernels (' // msg // ')'
+      return
+    end if
+    do si = 1, 2
+      n_in = sizes(si)
+      allocate(x(n_in, n_tok), ref(n_out, n_tok), y(n_out, n_tok), r(4 * n_in * n_out))
+      call random_number(x); x = x - 0.5_sp
+      do k = 1, size(types)
+        gt = types(k)
+        call random_matrix(gt, n_in, n_out, r, m)
+        do t = 1, n_tok
+          call matvec(m, x(:, t), ref(:, t))
+        end do
+        do mode = 1, merge(4, 3, gpu_has_tc())   ! mat-vec, dp4a, FP32, tensor cores
+          call gpu_set_mmq(mode == 2 .or. mode == 4)
+          call gpu_set_tc(mode == 4)
+          y = 0
+          if (mode == 1) then
+            call gpu_matmul_host(m, x(:, 1:1), y(:, 1:1))
+            err = maxval(abs(y(:, 1) - ref(:, 1)))
+          else
+            call gpu_matmul_host(m, x, y)
+            err = maxval(abs(y - ref))
+          end if
+          tol = merge(2e-2_sp, 1e-3_sp, mode == 2 .or. mode == 4) * max(1.0_sp, maxval(abs(ref)))
+          write (tag, '(i0)') n_in
+          call check('gpu ' // ggml_type_name(gt) // ' n_in=' // trim(tag) // ' ' // &
+                     trim(modes(mode)), err <= tol)
+        end do
+      end do
+      deallocate(x, ref, y, r)
+    end do
+    call gpu_set_mmq(.true.); call gpu_set_tc(.true.)
+  end subroutine test_gpu_kernels
+
+  !> Context shift: cache filled with keys rotated to positions 0..5; dropping
+  !> positions 1..2 (n_keep 1, d 2) must leave slot p+1 = key p+2 rotated to p.
+  !> CPU (kv_shift) and GPU (gpu_kv_shift: DtoD moves + fi_rope with pos -d).
+  subroutine test_kv_shift()
+    integer, parameter :: hd = 8, nkv = 2, ns = 6, n_keep = 1, d = 2
+    type(model_config_t)  :: cfg
+    type(model_weights_t) :: w
+    type(run_state_t)     :: s
+    type(gpu_model_t)     :: g, none
+    real(sp) :: kr(hd, nkv, ns), vr(hd, nkv, ns), kexp(hd, nkv, ns), kg(hd * nkv * ns), vg(hd * nkv * ns)
+    integer  :: p
+    logical  :: ok
+    character(len=:), allocatable :: msg
+
+    cfg%dim = hd * nkv; cfg%hidden_dim = 8; cfg%vocab_size = 4; cfg%n_layers = 1
+    cfg%n_heads = nkv; cfg%n_kv_heads = nkv; cfg%head_dim = hd; cfg%n_rot = hd
+    cfg%max_seq = ns; cfg%rope_type = rope_neox; cfg%rope_theta = 10000.0_sp
+    call alloc_run_state(cfg, s)
+    call random_number(kr); call random_number(vr)
+    do p = 0, ns - 1
+      s%key_cache(:, :, p + 1, 1) = kr(:, :, p + 1)
+      call rope_apply(s%key_cache(:, :, p + 1, 1), hd, nkv, hd, p, cfg%rope_theta, rope_neox)
+      s%value_cache(:, :, p + 1, 1) = vr(:, :, p + 1)
+    end do
+    kexp = s%key_cache(:, :, :, 1)
+    do p = n_keep, ns - d - 1                      ! expected: key p+d rotated to position p
+      kexp(:, :, p + 1) = kr(:, :, p + d + 1)
+      call rope_apply(kexp(:, :, p + 1), hd, nkv, hd, p, cfg%rope_theta, rope_neox)
+    end do
+    kg = reshape(s%key_cache(:, :, :, 1), [hd * nkv * ns])
+    vg = reshape(s%value_cache(:, :, :, 1), [hd * nkv * ns])
+
+    call kv_shift(cfg, w, s, none, n_keep, d, ns)
+    call check('kv_shift CPU keys', maxval(abs(s%key_cache(:, :, 1:ns - d, 1) - kexp(:, :, 1:ns - d))) < 1e-5_sp)
+    call check('kv_shift CPU values', maxval(abs(s%value_cache(:, :, n_keep + 1:ns - d, 1) - &
+                                                 vr(:, :, n_keep + d + 1:ns))) == 0.0_sp)
+
+    call gpu_init(ok, msg)
+    if (.not. ok) return
+    g%active = .true.; g%first_layer = 1
+    allocate(g%layers(1))
+    g%layers(1)%kcache = gpu_alloc(g, size(kg))
+    g%layers(1)%vcache = gpu_alloc(g, size(vg))
+    call gpu_upload_vec(g%layers(1)%kcache, kg)
+    call gpu_upload_vec(g%layers(1)%vcache, vg)
+    call gpu_kv_shift(cfg, g, n_keep, d, ns)
+    call gpu_download_vec(kg, g%layers(1)%kcache)
+    call gpu_download_vec(vg, g%layers(1)%vcache)
+    call check('kv_shift GPU keys', maxval(abs(reshape(kg, [hd, nkv, ns]) - kexp)) < 1e-5_sp)
+    call check('kv_shift GPU values', maxval(abs(reshape(vg(hd * nkv * n_keep + 1:hd * nkv * (ns - d)), &
+               [hd, nkv, ns - d - n_keep]) - vr(:, :, n_keep + d + 1:ns))) == 0.0_sp)
+  end subroutine test_kv_shift
+
+  !> Random weight matrix of type gt with sane fp16 scales (|d| ~ 1e-3).
+  subroutine random_matrix(gt, n_in, n_out, r, m)
+    integer, intent(in) :: gt, n_in, n_out
+    real(sp), intent(inout) :: r(:)
+    type(qmatrix_t), intent(out) :: m
+    integer :: j, b, bb, nb, i
+    integer :: hi(2), nh
+    m%gtype = gt; m%n_in = n_in; m%n_out = n_out
+    if (gt == ggml_f32) then
+      allocate(m%f(n_in, n_out))
+      call random_number(m%f)
+      m%f = m%f - 0.5_sp
+      return
+    end if
+    bb = ggml_block_bytes(gt); nb = n_in / ggml_block_elems(gt)
+    m%row_bytes = int(nb, i64) * bb
+    allocate(m%q(m%row_bytes, n_out))
+    select case (gt)              ! 1-based offsets of the high bytes of fp16 scale fields
+    case (ggml_q4_1, ggml_q5_1, ggml_q4_k, ggml_q5_k); hi = [2, 4];   nh = 2
+    case (ggml_q2_k);                                  hi = [82, 84]; nh = 2
+    case (ggml_q3_k);                                  hi = [110, 0]; nh = 1
+    case (ggml_q6_k);                                  hi = [210, 0]; nh = 1
+    case default;                                      hi = [2, 0];   nh = 1
+    end select
+    do j = 1, n_out
+      call random_number(r(1:m%row_bytes))
+      m%q(:, j) = int(int(r(1:m%row_bytes) * 256.0_sp) - 128, i8)
+      if (gt == ggml_f16) then
+        do i = 2, int(m%row_bytes), 2             ! |w| < 1: high byte 0x00..0x3B, random sign
+          m%q(i, j) = int(mod(int(r(i) * 1000.0), 59) + merge(128, 0, r(i - 1) < 0.5) - &
+                          merge(256, 0, r(i - 1) < 0.5), i8)
+        end do
+      else
+        do b = 0, nb - 1
+          m%q(b * bb + hi(1), j) = int(20, i8)
+          if (nh == 2) m%q(b * bb + hi(2), j) = int(20, i8)
+        end do
+      end if
+    end do
+  end subroutine random_matrix
+
+  !> Random K-quant / Q8_0 rows: fused kernels must equal dequant+dot.
+  subroutine test_fused_kernels()
+    integer, parameter :: n_in = 512, n_out = 7
+    real(sp) :: x(n_in), y(n_out), ref(n_out), xs(n_in / 32), r(1024)
+    integer(i8), allocatable :: q(:,:)
+    integer :: t, gt, bb, nb, j, b, k
+    integer, parameter :: types(3) = [ggml_q8_0, ggml_q4_k, ggml_q6_k]
+    character(len=4), parameter :: names(3) = ['q8_0', 'q4_k', 'q6_k']
+    call random_number(x); x = x - 0.5_sp
+    do k = 1, size(xs)
+      xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
+    end do
+    do t = 1, 3
+      gt = types(t); bb = ggml_block_bytes(gt); nb = n_in / ggml_block_elems(gt)
+      allocate(q(bb * nb, n_out))
+      do j = 1, n_out
+        call random_number(r)
+        q(:, j) = int(int(r(1:bb * nb) * 256.0_sp) - 128, i8)
+        do b = 0, nb - 1          ! sane fp16 scales (|d| ~ 1e-3)
+          select case (gt)
+          case (ggml_q8_0); q(b * bb + 2, j) = int(20, i8)
+          case (ggml_q4_k); q(b * bb + 2, j) = int(20, i8); q(b * bb + 4, j) = int(20, i8)
+          case (ggml_q6_k); q(b * bb + 210, j) = int(20, i8)
+          end select
+        end do
+        ref(j) = qrow_dot(q(:, j), gt, n_in, x)
+      end do
+      select case (gt)
+      case (ggml_q8_0); call matvec_q8_0(q, n_in, x, y)
+      case (ggml_q4_k); call matvec_q4_k(q, n_in, x, xs, y)
+      case (ggml_q6_k); call matvec_q6_k(q, n_in, x, y)
+      end select
+      call check('fused ' // names(t) // ' == dequant+dot', &
+                 maxval(abs(y - ref)) <= 1e-4_sp * max(1.0_sp, maxval(abs(ref))))
+      deallocate(q)
+    end do
+  end subroutine test_fused_kernels
+
+  !> Batched matmul must reproduce per-token matvec for f32 and quantized W.
+  subroutine test_matmul()
+    integer, parameter :: n_in = 512, n_out = 9, n_tok = 37
+    type(qmatrix_t) :: m
+    real(sp), allocatable :: x(:,:), y(:,:), ref(:,:), r(:)
+    integer :: t, k, gt, j, b
+    integer, parameter :: types(4) = [ggml_f32, ggml_q8_0, ggml_q4_k, ggml_q6_k]
+    character(len=4), parameter :: names(4) = ['f32 ', 'q8_0', 'q4_k', 'q6_k']
+    allocate(x(n_in, n_tok), y(n_out, n_tok), ref(n_out, n_tok), r(n_in * n_out))
+    call random_number(x); x = x - 0.5_sp
+    do k = 1, 4
+      gt = types(k)
+      m = qmatrix_t()
+      m%gtype = gt; m%n_in = n_in; m%n_out = n_out
+      if (gt == ggml_f32) then
+        call random_number(r)
+        m%f = reshape(r - 0.5_sp, [n_in, n_out])
+      else
+        m%row_bytes = int(n_in / ggml_block_elems(gt), i64) * ggml_block_bytes(gt)
+        allocate(m%q(m%row_bytes, n_out))
+        do j = 1, n_out
+          call random_number(r(1:m%row_bytes))
+          m%q(:, j) = int(int(r(1:m%row_bytes) * 256.0_sp) - 128, i8)
+          do b = 0, n_in / ggml_block_elems(gt) - 1
+            select case (gt)
+            case (ggml_q8_0); m%q(b * 34 + 2, j) = int(20, i8)
+            case (ggml_q4_k); m%q(b * 144 + 2, j) = int(20, i8); m%q(b * 144 + 4, j) = int(20, i8)
+            case (ggml_q6_k); m%q(b * 210 + 210, j) = int(20, i8)
+            end select
+          end do
+        end do
+      end if
+      do t = 1, n_tok
+        call matvec(m, x(:, t), ref(:, t))
+      end do
+      y = 0
+      call matmul_w(m, x, y)
+      call check('matmul ' // trim(names(k)) // ' == matvec per token', &
+                 maxval(abs(y - ref)) <= 1e-4_sp * max(1.0_sp, maxval(abs(ref))))
+    end do
+  end subroutine test_matmul
+
+  subroutine test_rmsnorm()
+    real(sp) :: x(4), w(4), o(4), v(4, 2)
+    x = [1.0_sp, 2.0_sp, 3.0_sp, 4.0_sp]
+    w = 1.0_sp
+    call rmsnorm(o, x, w, 0.0_sp)
+    call check('rmsnorm unit rms', close_to(sqrt(sum(o * o) / 4.0_sp), 1.0_sp, 1e-5_sp))
+    call check('rmsnorm value', close_to(o(1), 1.0_sp / sqrt(7.5_sp), 1e-5_sp))
+    v(:, 1) = x; v(:, 2) = 2 * x
+    call rmsnorm_heads(v, w, 4, 2, 0.0_sp)
+    call check('rmsnorm_heads scale-invariant', maxval(abs(v(:, 1) - v(:, 2))) < 1e-5_sp)
+  end subroutine test_rmsnorm
+
+  subroutine test_softmax()
+    real(sp) :: x(5)
+    x = [1.0_sp, 2.0_sp, 3.0_sp, 1000.0_sp, -5.0_sp]
+    call softmax(x)
+    call check('softmax sums to 1', close_to(sum(x), 1.0_sp, 1e-5_sp))
+    call check('softmax stable', close_to(x(4), 1.0_sp, 1e-5_sp))
+    x = 0
+    call softmax(x)
+    call check('softmax uniform', all(abs(x - 0.2_sp) < 1e-6_sp))
+  end subroutine test_softmax
+
+  subroutine test_silu()
+    real(sp) :: g(2), u(2)
+    call check('silu(0)', silu(0.0_sp) == 0.0_sp)
+    call check('silu(1)', close_to(silu(1.0_sp), 0.7310586_sp, 1e-5_sp))
+    g = [1.0_sp, -1.0_sp]; u = [2.0_sp, 3.0_sp]
+    call swiglu(g, u)
+    call check('swiglu', close_to(g(1), 2 * 0.7310586_sp, 1e-5_sp) .and. &
+                         close_to(g(2), 3 * (-0.2689414_sp), 1e-5_sp))
+  end subroutine test_silu
+
+  subroutine test_rope()
+    real(sp) :: v(8, 2), v0(8, 2), a(8, 1), b(8, 1)
+    real(sp) :: dot_ab
+    call random_number(v); v0 = v
+    call rope_apply(v, 8, 2, 8, 0, 10000.0_sp, rope_norm)
+    call check('rope pos 0 identity', maxval(abs(v - v0)) < 1e-6_sp)
+    call rope_apply(v, 8, 2, 8, 17, 10000.0_sp, rope_norm)
+    call check('rope norm preserves length', close_to(norm2(v(:, 1)), norm2(v0(:, 1)), 1e-5_sp))
+    v = v0
+    call rope_apply(v, 8, 2, 8, 17, 10000.0_sp, rope_neox)
+    call check('rope neox preserves length', close_to(norm2(v(:, 2)), norm2(v0(:, 2)), 1e-5_sp))
+    ! first pair: theta^0 = 1 -> plain rotation by `pos` radians
+    v = 0; v(1, 1) = 1
+    call rope_apply(v, 8, 1, 8, 1, 10000.0_sp, rope_norm)
+    call check('rope norm pair (1,2)', close_to(v(1, 1), cos(1.0_sp), 1e-6_sp) .and. &
+                                       close_to(v(2, 1), sin(1.0_sp), 1e-6_sp))
+    ! rope_freqs divisors: frequency / 2 at position 34 == position 17
+    a = v0(:, 1:1); b = v0(:, 1:1)
+    call rope_apply(a, 8, 1, 8, 34, 10000.0_sp, rope_norm, [2.0_sp, 2.0_sp, 2.0_sp, 2.0_sp])
+    call rope_apply(b, 8, 1, 8, 17, 10000.0_sp, rope_norm)
+    call check('rope freq_factors', maxval(abs(a - b)) < 1e-5_sp)
+    ! linear scaling (factor 4) is folded into the divisors at load: pos 40 -> 10
+    a = v0(:, 1:1); b = v0(:, 1:1)
+    call rope_apply(a, 8, 1, 8, 40, 10000.0_sp, rope_neox, [1.0_sp, 1.0_sp, 1.0_sp, 1.0_sp] * 4.0_sp)
+    call rope_apply(b, 8, 1, 8, 10, 10000.0_sp, rope_neox)
+    call check('rope linear scaling', maxval(abs(a - b)) < 1e-5_sp)
+    v = 0; v(1, 1) = 1
+    call rope_apply(v, 8, 1, 8, 1, 10000.0_sp, rope_neox)
+    call check('rope neox pair (1,5)', close_to(v(5, 1), sin(1.0_sp), 1e-6_sp))
+    ! relative-position property: <R(p)a, R(p+d)b> depends only on d
+    call random_number(a); call random_number(b)
+    v(:, 1:1) = a; v0(:, 1:1) = b
+    call rope_apply(v(:, 1:1), 8, 1, 8, 3, 10000.0_sp, rope_neox)
+    call rope_apply(v0(:, 1:1), 8, 1, 8, 8, 10000.0_sp, rope_neox)
+    dot_ab = sum(v(:, 1) * v0(:, 1))
+    v(:, 1:1) = a; v0(:, 1:1) = b
+    call rope_apply(v(:, 1:1), 8, 1, 8, 40, 10000.0_sp, rope_neox)
+    call rope_apply(v0(:, 1:1), 8, 1, 8, 45, 10000.0_sp, rope_neox)
+    call check('rope relative position', close_to(sum(v(:, 1) * v0(:, 1)), dot_ab, 1e-4_sp))
+  end subroutine test_rope
+
+  subroutine test_attention()
+    integer, parameter :: hd = 4, nh = 4, nkv = 2, ms = 3
+    real(sp) :: q(hd, nh), kc(hd, nkv, ms), vc(hd, nkv, ms), att(ms, nh), o(hd, nh)
+    integer :: h, g
+    call random_number(q); call random_number(kc); call random_number(vc)
+    call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 1, att, o)
+    ok1: block
+      logical :: good
+      good = .true.
+      do h = 1, nh
+        g = (h - 1) / (nh / nkv) + 1
+        good = good .and. maxval(abs(o(:, h) - vc(:, g, 1))) < 1e-6_sp
+      end do
+      call check('attention single position returns V (GQA mapping)', good)
+    end block ok1
+    call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o)
+    call check('attention weights sum to 1', all(abs(sum(att(1:3, :), dim=1) - 1.0_sp) < 1e-5_sp))
+    ! with identical keys the weights are uniform -> output = mean(V)
+    kc(:, :, 2) = kc(:, :, 1); kc(:, :, 3) = kc(:, :, 1)
+    call attention_gqa(q, kc, vc, hd, nh, nkv, ms, 3, att, o)
+    call check('attention uniform -> mean(V)', &
+      maxval(abs(o(:, 1) - sum(vc(:, 1, :), dim=2) / 3.0_sp)) < 1e-5_sp)
+  end subroutine test_attention
+
+  subroutine test_sort()
+    real(sp) :: p(6)
+    integer  :: idx(6), j
+    p = [0.1_sp, 0.5_sp, 0.05_sp, 0.2_sp, 0.15_sp, 0.0_sp]
+    idx = [(j, j = 1, 6)]
+    call sort_desc(p, idx)
+    call check('sort_desc order', all(idx == [2, 4, 5, 1, 3, 6]))
+  end subroutine test_sort
+
+end program test_math
