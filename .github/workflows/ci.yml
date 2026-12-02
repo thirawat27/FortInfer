@@ -34,7 +34,7 @@ jobs:
       MINGW_TAG: 16.2.0-rt_v14-rev1
       MINGW_ASSET: x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install gfortran (MinGW-Builds)
         shell: pwsh
         env:
@@ -77,7 +77,7 @@ jobs:
     # Debian bookworm + GCC 15: glibc 2.36, so the binary also runs on older distros
     container: gcc:15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build + unit tests (make)
         run: |
           gfortran --version
@@ -105,7 +105,7 @@ jobs:
     name: macOS (Homebrew gfortran, arm64)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install gfortran
         run: |
           brew list gcc >/dev/null 2>&1 || brew install gcc
