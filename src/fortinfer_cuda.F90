@@ -227,7 +227,7 @@ module fortinfer_cuda
                  k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, &
                  k_attn_part, k_attn_part_tile, k_attn_combine, &
                  k_attn_part_h, k_attn_part_tile_h, k_rope_h, k_store_h, k_fa_tc64, k_fa_tc128, &
-                 k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1
+                 k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1, k_tc_q2k, k_tc_q3k
   !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
   type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
   type(c_ptr) :: k_matvec_f16 = c_null_ptr, k_matvec_q2k = c_null_ptr, k_matvec_q3k = c_null_ptr
@@ -390,6 +390,8 @@ contains
       if (.not. get_fn('fi_tc_q4_1', k_tc_q4_1, msg)) return
       if (.not. get_fn('fi_tc_q5_0', k_tc_q5_0, msg)) return
       if (.not. get_fn('fi_tc_q5_1', k_tc_q5_1, msg)) return
+      if (.not. get_fn('fi_tc_q2k', k_tc_q2k, msg)) return
+      if (.not. get_fn('fi_tc_q3k', k_tc_q3k, msg)) return
       if (.not. get_fn('fi_fa_tc64', k_fa_tc64, msg)) return
       if (.not. get_fn('fi_fa_tc128', k_fa_tc128, msg)) return
     end if
@@ -755,10 +757,10 @@ contains
     a_w = m%ptr; a_rb = m%row_bytes; a_t = m%gtype; a_in = m%n_in; a_out = m%n_out
     a_x = x; a_y = y; a_n = n
     if (n > 1) then
-      ! int8 paths: dp4a and tensor cores for Q8_0 / K-quants; Q4_0..Q5_1 on tensor cores only
+      ! int8 paths: dp4a and tensor cores for Q8_0 / Q4_K..Q6_K; Q4_0..Q5_1, Q2_K, Q3_K on tensor cores only
       if (use_mmq .and. mod(m%n_in, 256) == 0 .and. &
           (any(m%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q8_0]) .or. &
-           (have_tc .and. use_tc .and. any(m%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])))) then
+           (have_tc .and. use_tc .and. any(m%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, ggml_q2_k, ggml_q3_k])))) then
         a_q = mmq_xq; a_d = mmq_xd               ! int8 X + dp4a kernels
         call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
                     [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
@@ -771,6 +773,8 @@ contains
           case (ggml_q4_1); fn = k_tc_q4_1
           case (ggml_q5_0); fn = k_tc_q5_0
           case (ggml_q5_1); fn = k_tc_q5_1
+          case (ggml_q2_k); fn = k_tc_q2k
+          case (ggml_q3_k); fn = k_tc_q3k
           case default;     fn = k_tc_q8_0
           end select
           call launch2(fn, (m%n_out + 63) / 64, (n + 31) / 32, 128, &

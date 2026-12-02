@@ -51,9 +51,9 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
     `cuGraphExecUpdate` + one `cuGraphLaunch` (`--no-graph` turns this off).
   - Prefill uses int8 mat-mul in the MMQ style: tensor cores (`mma.sync`
     m16n8k16 s8) on sm_80+ (Ampere/Ada/Hopper) for Q4_0, Q4_1, Q5_0, Q5_1,
-    Q8_0, Q4_K, Q5_K and Q6_K; `dp4a` on older GPUs for Q8_0 and the K-quants.
-    Both PTX images are embedded; the right one is picked at run time. F16,
-    BF16, Q2_K and Q3_K prefill still use the FP32 mat-mul.
+    Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K; `dp4a` on older GPUs for Q8_0 and
+    Q4_K–Q6_K. Both PTX images are embedded; the right one is picked at run
+    time. F16 and BF16 prefill still use the FP32 mat-mul.
   - Attention is split-K flash-decoding (chunks of 256 positions with an online
     softmax, merged by a second kernel; short contexts halve the chunk down to
     32 positions so the GPU gets at least 64 blocks). GQA heads that share a KV
@@ -143,33 +143,29 @@ The program writes the generated text to stdout, and `[backend]`, `[prompt]` and
 
 ## Performance
 
-Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB).
-Qwen3-0.6B in every supported quant type, 252-token prompt, 64 greedy tokens,
-compared with llama.cpp (`llama-bench -p 252 -n 64`, CUDA build) on the same
-machine. All numbers tok/s:
+Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB)
+against llama.cpp on the same machine: Qwen3-0.6B in every supported quant
+type, 252-token prompt, 64 greedy tokens. All numbers tok/s; full tables and
+method in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Type | CPU decode | llama.cpp CPU decode | GPU prompt | llama.cpp GPU prompt | GPU decode | llama.cpp GPU decode |
-|---|---|---|---|---|---|---|
-| F16 | 33.1 | 39.0 | 645 | 11865 | 118 | 130 |
-| Q2_K | 36.6 | 119 | 624 | 13030 | 226 | 312 |
-| Q3_K_M | 38.0 | 105 | 918 | 14944 | 206 | 273 |
-| Q4_0 | 45.5 | 76.4 | 4059 | 15347 | 251 | 313 |
-| Q4_1 | 45.4 | 77.2 | 3098 | 15360 | 241 | 307 |
-| Q4_K_M | 51.7 | 78.1 | 3770 | 16060 | 211 | 285 |
-| Q5_0 | 32.1 | 68.9 | 3793 | 15550 | 222 | 280 |
-| Q5_1 | 31.7 | 42.2 | 3096 | 14584 | 219 | 277 |
-| Q5_K_M | 38.8 | 74.7 | 3552 | 15441 | 204 | 262 |
-| Q6_K | 34.6 | 72.0 | 4178 | 15078 | 187 | 249 |
-| Q8_0 | 57.4 | 44.9 | 3355 | — | 180 | — |
+| Type | GPU prompt | llama.cpp | GPU decode | llama.cpp | CPU prompt | llama.cpp | CPU decode | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| F16 | 616 | 12427 | 121 | 122 | 200 | 344 | 29.5 | 43.5 |
+| Q2_K | 3792 | 12051 | 223 | 292 | 262 | 773 | 37.8 | 136 |
+| Q3_K_M | 4239 | 14369 | 202 | 252 | 261 | 822 | 40.3 | 122 |
+| Q4_0 | 4100 | 15111 | 248 | 289 | 265 | 653 | 49.4 | 121 |
+| Q4_1 | 3093 | 14213 | 235 | 269 | 251 | 329 | 47.1 | 95.1 |
+| Q4_K_M | 3801 | 14696 | 217 | 261 | 259 | 932 | 52.8 | 105 |
+| Q5_0 | 3877 | 14264 | 227 | 255 | 211 | 412 | 37.0 | 82.9 |
+| Q5_1 | 3099 | 14856 | 218 | 273 | 207 | 266 | 34.0 | 90.4 |
+| Q5_K_M | 3594 | 15044 | 203 | 265 | 249 | 722 | 41.8 | 92.8 |
+| Q6_K | 4222 | 15139 | 201 | 245 | 190 | 710 | 36.1 | 85.3 |
+| Q8_0 | 3476 | 16129 | 186 | 218 | 250 | 476 | 62.0 | 76.4 |
 
-In short: GPU decode reaches 70–90 % of llama.cpp. GPU prefill is 4–5× behind,
-and further for F16/Q2_K/Q3_K, which still use the FP32 mat-mul. CPU decode
-beats llama.cpp on Q8_0, is close on F16 and Q5_1, and trails on the rest
-(2–3× on Q2_K/Q3_K). CPU prompt speed is
-170–250 tok/s for every type. Greedy output is identical on CPU and GPU for
-every type except Q4_1 (int8 prefill rounding; `--no-mmq --kv-f32` matches).
-Laptop GPU decode varies by about ±20 % between runs (clocks/power). Details
-and the before/after numbers are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+In short, relative to llama.cpp: GPU decode 76–100 %, GPU prefill 21–31 %
+(F16 5 %), CPU decode 28–81 %, CPU prefill 27–78 %. Greedy output is
+identical on CPU and GPU for every type except Q4_1 (int8 prefill rounding;
+`--no-mmq --kv-f32` matches). Run `tools/bench.ps1` to reproduce.
 
 Larger model, measured before the latest decode work (460-token prompt):
 
@@ -211,6 +207,8 @@ gpu/kernels.cu               CUDA kernels (compiled to PTX)
 tools/embed_ptx.f90          PTX -> Fortran module
 test/test_math.f90           unit tests (CPU kernels; GPU vs CPU when available)
 docs/ARCHITECTURE.md         design, measurements, known limitations
+docs/BENCHMARKS.md           comparison with llama.cpp, every quant type
+tools/bench.ps1              CPU/GPU benchmark + output check over GGUF files
 ```
 
 ## Limitations
@@ -218,9 +216,9 @@ docs/ARCHITECTURE.md         design, measurements, known limitations
 - Supported architectures are llama, qwen2 and qwen3. Gemma, Phi, MoE and
   multimodal models are not.
 - IQ* quantization types are not supported.
-- GPU prefill for F16, BF16, Q2_K and Q3_K uses the FP32 mat-mul (4–6× slower
-  than the int8 types). On the CPU, Q2_K and Q3_K decode is 2–3× behind
-  llama.cpp.
+- GPU prefill for F16 and BF16 uses the FP32 mat-mul (about 6× slower than
+  the int8 types). On the CPU, Q2_K and Q3_K have no fused mat-vec kernel
+  (decode ~0.3× llama.cpp).
 - RoPE YaRN / LongRoPE scaling is not implemented (linear scaling is).
 - Context shift forgets the dropped tokens; there is no summarisation.
 - Tensor-core attention needs head_dim 64 or 128 and the fp16 KV cache. Other
