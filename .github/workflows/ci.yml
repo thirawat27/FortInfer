@@ -54,7 +54,7 @@ jobs:
         run: |
           $ver = '${{ github.ref_name }}'.TrimStart('v')
           New-Item -ItemType Directory -Force dist/fortinfer | Out-Null
-          Copy-Item build/release/fortinfer.exe, README.md dist/fortinfer/
+          Copy-Item build/release/fortinfer.exe, README.md, LICENSE dist/fortinfer/
           Compress-Archive -Path dist/fortinfer -DestinationPath dist/fortinfer-windows-x86_64.zip
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
@@ -93,7 +93,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist/fortinfer
-          cp build/linux/release/fortinfer README.md install.sh dist/fortinfer/
+          cp build/linux/release/fortinfer README.md LICENSE install.sh dist/fortinfer/
           tar -C dist -czf dist/fortinfer-linux-x86_64.tar.gz fortinfer
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
@@ -120,7 +120,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist/fortinfer
-          cp build/darwin/release/fortinfer README.md install.sh dist/fortinfer/
+          cp build/darwin/release/fortinfer README.md LICENSE install.sh dist/fortinfer/
           tar -C dist -czf dist/fortinfer-macos-arm64.tar.gz fortinfer
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')

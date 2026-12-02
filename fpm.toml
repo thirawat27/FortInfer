@@ -1,6 +1,6 @@
 name = "fortinfer"
 version = "0.1.0"
-license = "MIT"
+license = "GPL-3.0-only"
 description = "Zero-dependency LLM inference engine (GGUF; llama / qwen2 / qwen3) in Fortran 2023"
 categories = ["machine learning"]
 keywords = ["llm", "inference", "transformer", "gguf"]
