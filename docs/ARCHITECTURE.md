@@ -7,7 +7,10 @@ Everything below is **implemented** unless marked *proposed*. Last updated
 
 ## Scope & evidence checked
 - Toolchain: GNU Fortran 16.2.0 (MinGW-Builds, x86_64) → `-std=f2023`.
-  `fpm` is **not installed** here; `build.ps1` runs the same compile as the fpm
+  **Minimum is gfortran 15**: `do concurrent` locality specifiers
+  (`local` / `shared` / `default(none)`) are a syntax error in gfortran 14.
+  `fpm` is **not installed** here; `build.ps1` (Windows), `Makefile`
+  (Linux/macOS) and `CMakeLists.txt` (any) run the same compile as the fpm
   command documented in `fpm.toml`.
 - GPU: NVIDIA RTX 4050 Laptop (6 GB), driver 621.47; CUDA 12.9 + MSVC 2022 only
   needed to *regenerate* the embedded PTX (`build.ps1 -Ptx`).
@@ -179,7 +182,7 @@ deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
 | 5 | IQ* quantization types are rejected at load | Low | Add grid tables + dequant if needed |
 | 6 | Only llama / qwen2 / qwen3 architectures | Low | Gemma/Phi need different norms/activations |
 | 7 | One CUDA context per process; a C handle is not thread-safe | Low | Documented in `fortinfer_capi` |
-| 8 | The GPU backend needs `-D_WIN32` on Windows (gfortran defines no Windows macro) | Low | Set in `build.ps1` and the `fpm.toml` notes |
+| 8 | The GPU backend needs `-D_WIN32` on Windows (gfortran defines no Windows macro) | Low | Set in `build.ps1`, `CMakeLists.txt` (`if(WIN32)`) and the `fpm.toml` notes |
 
 Resolved in this pass: batched prefill (CPU + GPU), Q8_0/Q5_K GPU kernels,
 parallel GPU attention, full Unicode tables, `rope_freqs`, Q2_K/Q3_K (CPU + GPU),
@@ -311,11 +314,38 @@ Verified: Qwen3-0.6B recalls facts from turn 1 in turn 2 (turn 2 prefills only i
 (`-fcheck=all`) runs clean. Stdin is read as UTF-16 through `ReadConsoleW` on a
 Windows console (Thai input), and with a plain `read` when piped.
 
+## Platforms, builds and distribution
+Only two files are platform-specific, both keyed on `_WIN32` (passed with
+`-D_WIN32` on Windows):
+
+| File | Windows | Linux / macOS |
+|---|---|---|
+| `fortinfer_os.F90` | argv via `CommandLineToArgvW` (UTF-16 → UTF-8), console input via `ReadConsoleW`, `SetConsoleOutputCP(65001)` | `get_command_argument` / formatted `read` already give UTF-8 bytes |
+| `fortinfer_cuda.F90` | `LoadLibraryA("nvcuda.dll")` + `GetProcAddress` | `dlopen("libcuda.so.1", RTLD_NOW)` + `dlsym`; on macOS the open fails and `gpu_init` reports "no NVIDIA driver", so everything stays on the CPU |
+
+Linking: Windows is fully `-static`. On Linux/macOS only the compiler
+runtimes are bundled (`-static-libgfortran -static-libgcc`, `libgomp.a` by
+path): a fully static glibc binary cannot `dlopen` the NVIDIA driver.
+Build outputs are per platform (`build/release` for `build.ps1`,
+`build/<os>/release` for make, `build/cmake`) so a shared checkout (WSL on the
+same drive) never mixes objects. `-march=native` is the local default;
+release packages use `x86-64-v3` / `-mcpu=apple-m1`.
+
+CI (`.github/workflows/ci.yml`): Windows (MinGW-Builds 16.2 gfortran, `build.ps1
+-Test`), Linux (`gcc:15` container, Debian bookworm / glibc 2.36, make and
+CMake + ctest) and macOS arm64 (Homebrew gcc, make). GPU tests skip on the
+runners. A `v*` tag packages `fortinfer-windows-x86_64.zip`,
+`fortinfer-setup-x86_64.exe` (Inno Setup, `installer/fortinfer.iss`: per-user
+or admin install, adds the folder to PATH, uninstall removes it),
+`fortinfer-linux-x86_64.tar.gz`, `fortinfer-macos-arm64.tar.gz` and
+`SHA256SUMS.txt` into a GitHub Release. `install.sh` installs on Linux/macOS
+from an unpacked tarball, a checkout (`--source`) or the latest release.
+
 ## Open questions
 - None blocking. AMD/Intel GPUs (Vulkan backend) were considered and not chosen.
 
 ## Safe next actions
-1. `./build.ps1 -Test` — release build + unit tests.
+1. `./build.ps1 -Test` (Windows) / `make test` (Linux, macOS) — release build + unit tests.
 2. `./build.ps1 -Ptx` after editing `gpu/kernels.cu` (needs nvcc + MSVC).
 3. Finding 3 first when a Llama-3.x GGUF is available (`--info` shows `rope_freqs : T`).
 4. Finding 1: f16 tensor-core prefill for F16/BF16 models.

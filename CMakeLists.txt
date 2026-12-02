@@ -130,7 +130,9 @@ function(fortinfer_link target)
   if(FI_STATIC_GOMP)
     # -fopenmp on the link line would add -lgomp (shared); give the archive instead
     target_link_options(${target} PRIVATE ${FI_LINK_OPTS})
-    target_link_libraries(${target} PRIVATE ${FI_STATIC_GOMP} Threads::Threads)
+    # FindThreads needs C/CXX enabled; libgomp only needs the driver's -pthread
+    target_link_libraries(${target} PRIVATE ${FI_STATIC_GOMP})
+    target_link_options(${target} PRIVATE -pthread)
     if(FI_STATIC_QM)
       target_link_libraries(${target} PRIVATE ${FI_STATIC_QM})
     endif()
@@ -138,11 +140,6 @@ function(fortinfer_link target)
     target_link_options(${target} PRIVATE ${FI_LINK_OPTS} $<$<BOOL:${FORTINFER_OPENMP}>:-fopenmp>)
   endif()
 endfunction()
-
-if(FI_STATIC_GOMP)
-  set(THREADS_PREFER_PTHREAD_FLAG ON)
-  find_package(Threads REQUIRED)
-endif()
 
 add_executable(fortinfer app/main.f90)
 fortinfer_link(fortinfer)

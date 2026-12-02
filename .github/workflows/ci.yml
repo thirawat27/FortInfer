@@ -26,20 +26,23 @@ env:
 
 jobs:
   windows:
-    name: Windows (MSYS2 UCRT64 gfortran)
+    name: Windows (MinGW-Builds gfortran)
     runs-on: windows-latest
+    env:
+      # MinGW-Builds (the toolchain build.ps1 is developed with) ships static
+      # libgomp.a, which -static needs; MSYS2's gcc-fortran has only the DLL import lib.
+      MINGW_TAG: 16.2.0-rt_v14-rev1
+      MINGW_ASSET: x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1.7z
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: UCRT64
-          update: false
-          install: mingw-w64-ucrt-x86_64-gcc-fortran
-      - name: Put gfortran on PATH
+      - name: Install gfortran (MinGW-Builds)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          gh release download $env:MINGW_TAG -R niXman/mingw-builds-binaries -p $env:MINGW_ASSET -D $env:RUNNER_TEMP
+          7z x "$env:RUNNER_TEMP\$env:MINGW_ASSET" "-o$env:RUNNER_TEMP" -y | Out-Null
+          "$env:RUNNER_TEMP\mingw64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Build + unit tests
         shell: pwsh
         run: |

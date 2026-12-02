@@ -98,7 +98,7 @@ Requirements: **gfortran ≥ 15** (`do concurrent` locality specifiers need it) 
 nothing else. OpenMP comes with gfortran. The GPU kernels are already embedded as
 PTX in `src/fortinfer_cuda_ptx.f90`, so the CUDA Toolkit is optional.
 
-Windows (PowerShell, MinGW/MSYS2 gfortran):
+Windows (PowerShell, MinGW-Builds gfortran; needs the static `libgomp.a`, which MSYS2 does not ship):
 
 ```powershell
 ./build.ps1                  # release: build/release/fortinfer.exe (static)
@@ -151,7 +151,7 @@ On Linux/macOS drop `-static -D_WIN32` and `-lshell32`.
 CPU. CUDA Toolkit (and MSVC on Windows) is needed only to rebuild the kernels.
 
 **CI:** `.github/workflows/ci.yml` builds and runs the unit tests on Windows
-(MSYS2 UCRT64), Linux (`gcc:15` container, make + CMake) and macOS (Homebrew).
+(MinGW-Builds 16.2), Linux (`gcc:15` container, make + CMake) and macOS (Homebrew).
 Pushing a `v*` tag also packages the binaries, builds the Inno Setup installer
 (`installer/fortinfer.iss`) and publishes a GitHub Release with `SHA256SUMS.txt`.
 
