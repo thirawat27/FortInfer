@@ -145,27 +145,54 @@ The program writes the generated text to stdout, and `[backend]`, `[prompt]` and
 
 Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB)
 against llama.cpp on the same machine: Qwen3-0.6B in every supported quant
-type, 252-token prompt, 64 greedy tokens. All numbers tok/s; full tables and
-method in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+type, 252-token prompt, 64 greedy tokens. Speeds are tok/s; **%** is FortInfer
+as a percentage of llama.cpp (100 % = equal). Method and before/after numbers
+are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Type | GPU prompt | llama.cpp | GPU decode | llama.cpp | CPU prompt | llama.cpp | CPU decode | llama.cpp |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| F16 | 616 | 12427 | 121 | 122 | 200 | 344 | 29.5 | 43.5 |
-| Q2_K | 3792 | 12051 | 223 | 292 | 262 | 773 | 37.8 | 136 |
-| Q3_K_M | 4239 | 14369 | 202 | 252 | 261 | 822 | 40.3 | 122 |
-| Q4_0 | 4100 | 15111 | 248 | 289 | 265 | 653 | 49.4 | 121 |
-| Q4_1 | 3093 | 14213 | 235 | 269 | 251 | 329 | 47.1 | 95.1 |
-| Q4_K_M | 3801 | 14696 | 217 | 261 | 259 | 932 | 52.8 | 105 |
-| Q5_0 | 3877 | 14264 | 227 | 255 | 211 | 412 | 37.0 | 82.9 |
-| Q5_1 | 3099 | 14856 | 218 | 273 | 207 | 266 | 34.0 | 90.4 |
-| Q5_K_M | 3594 | 15044 | 203 | 265 | 249 | 722 | 41.8 | 92.8 |
-| Q6_K | 4222 | 15139 | 201 | 245 | 190 | 710 | 36.1 | 85.3 |
-| Q8_0 | 3476 | 16129 | 186 | 218 | 250 | 476 | 62.0 | 76.4 |
+**Summary**
 
-In short, relative to llama.cpp: GPU decode 76–100 %, GPU prefill 21–31 %
-(F16 5 %), CPU decode 28–81 %, CPU prefill 27–78 %. Greedy output is
-identical on CPU and GPU for every type except Q4_1 (int8 prefill rounding;
-`--no-mmq --kv-f32` matches). Run `tools/bench.ps1` to reproduce.
+| | FortInfer vs llama.cpp | Best type | Weakest type |
+|---|---|---|---|
+| GPU decode | 76–99 % | F16 (99 %, about equal) | Q2_K (76 %) |
+| GPU prompt | 5–31 % | Q2_K (31 %) | F16 (5 %, FP32 mat-mul) |
+| CPU decode | 28–81 % | Q8_0 (81 %) | Q2_K (28 %) |
+| CPU prompt | 27–78 % | Q5_1 (78 %) | Q6_K (27 %) |
+
+**GPU (`-ngl -1` / `-ngl 99`)**
+
+| Type | FortInfer prompt | llama.cpp prompt | % | FortInfer decode | llama.cpp decode | % |
+|---|---:|---:|---:|---:|---:|---:|
+| F16 | 616 | 12,427 | 5 % | 121 | 122 | 99 % |
+| Q2_K | 3,792 | 12,051 | 31 % | 223 | 292 | 76 % |
+| Q3_K_M | 4,239 | 14,369 | 30 % | 202 | 252 | 80 % |
+| Q4_0 | 4,100 | 15,111 | 27 % | 248 | 289 | 86 % |
+| Q4_1 | 3,093 | 14,213 | 22 % | 235 | 269 | 87 % |
+| Q4_K_M | 3,801 | 14,696 | 26 % | 217 | 261 | 83 % |
+| Q5_0 | 3,877 | 14,264 | 27 % | 227 | 255 | 89 % |
+| Q5_1 | 3,099 | 14,856 | 21 % | 218 | 273 | 80 % |
+| Q5_K_M | 3,594 | 15,044 | 24 % | 203 | 265 | 77 % |
+| Q6_K | 4,222 | 15,139 | 28 % | 201 | 245 | 82 % |
+| Q8_0 | 3,476 | 16,129 | 22 % | 186 | 218 | 85 % |
+
+**CPU only (`-ngl 0`; llama.cpp `-dev none -t 12`)**
+
+| Type | FortInfer prompt | llama.cpp prompt | % | FortInfer decode | llama.cpp decode | % |
+|---|---:|---:|---:|---:|---:|---:|
+| F16 | 200 | 344 | 58 % | 29.5 | 43.5 | 68 % |
+| Q2_K | 262 | 773 | 34 % | 37.8 | 136 | 28 % |
+| Q3_K_M | 261 | 822 | 32 % | 40.3 | 122 | 33 % |
+| Q4_0 | 265 | 653 | 41 % | 49.4 | 121 | 41 % |
+| Q4_1 | 251 | 329 | 76 % | 47.1 | 95.1 | 50 % |
+| Q4_K_M | 259 | 932 | 28 % | 52.8 | 105 | 50 % |
+| Q5_0 | 211 | 412 | 51 % | 37.0 | 82.9 | 45 % |
+| Q5_1 | 207 | 266 | 78 % | 34.0 | 90.4 | 38 % |
+| Q5_K_M | 249 | 722 | 34 % | 41.8 | 92.8 | 45 % |
+| Q6_K | 190 | 710 | 27 % | 36.1 | 85.3 | 42 % |
+| Q8_0 | 250 | 476 | 53 % | 62.0 | 76.4 | 81 % |
+
+Greedy output is identical on CPU and GPU for every type except Q4_1 (int8
+prefill rounding; `--no-mmq --kv-f32` matches). Run `tools/bench.ps1` to
+reproduce.
 
 Larger model, measured before the latest decode work (460-token prompt):
 
