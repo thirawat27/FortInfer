@@ -754,6 +754,7 @@ contains
     integer(c_int64_t), target :: a_w, a_rb, a_x, a_y, a_q, a_d
     integer(c_int),     target :: a_t, a_in, a_out, a_n
     type(c_ptr) :: fn
+    integer :: tok
     a_w = m%ptr; a_rb = m%row_bytes; a_t = m%gtype; a_in = m%n_in; a_out = m%n_out
     a_x = x; a_y = y; a_n = n
     if (n > 1) then
@@ -764,7 +765,7 @@ contains
         a_q = mmq_xq; a_d = mmq_xd               ! int8 X + dp4a kernels
         call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
                     [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
-        if (have_tc .and. use_tc) then         ! int8 tensor cores: 64 rows x 32 tokens per block
+        if (have_tc .and. use_tc) then         ! int8 tensor cores: 64 rows x 64 (Q2_K 32) tokens per block
           select case (m%gtype)
           case (ggml_q4_k); fn = k_tc_q4k
           case (ggml_q5_k); fn = k_tc_q5k
@@ -777,7 +778,8 @@ contains
           case (ggml_q3_k); fn = k_tc_q3k
           case default;     fn = k_tc_q8_0
           end select
-          call launch2(fn, (m%n_out + 63) / 64, (n + 31) / 32, 128, &
+          tok = merge(32, 64, m%gtype == ggml_q2_k)   ! = TC_TOK(KIND) in gpu/kernels.cu
+          call launch2(fn, (m%n_out + 63) / 64, (n + tok - 1) / tok, 128, &
                        [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_q), c_loc(a_d), &
                         c_loc(a_y), c_loc(a_n)])
           return

@@ -846,16 +846,17 @@ fi_mmq_q6k(const u8* W, long long row_bytes, int n_in, int n_out,
 // Tensor-core (int8 mma.sync m16n8k16) mat-mul for prefill, sm_80+.
 //
 // Same int8 activations as the dp4a path (fi_quantize_q8).  Block = 4 warps,
-// tile = 64 output rows x 32 tokens; per 256-input super-block the block
-// decodes W into shared memory as int8 + per-16 scale (+ per-32 min for
-// Q4_K/Q5_K) and stages Xq/Xd; warp w owns rows 16w..16w+15 and all 32
-// tokens (four n8 tiles).  Every 16-input slice is one mma per tile; the int32
-// result is rescaled by scale(row, slice) * dx(token, slice/2) into float
-// accumulators, and the min terms are subtracted once per 32 inputs.
-//   Launch: grid (ceil(n_out/64), ceil(ntok/32)), block 128.  n_in % 256 == 0.
+// tile = 64 output rows x TOK tokens (TOK = 64, Q2_K 32 to fit shared memory);
+// per 256-input super-block the block decodes W into shared memory as int8 +
+// per-16 scale (+ per-32 min for Q4_K/Q5_K/Q4_1/Q5_1) and stages Xq/Xd; warp w
+// owns rows 16w..16w+15 and all TOK tokens (TOK/8 n8 tiles).  Types with one
+// scale per 32 inputs chain the two k16 mma of a 32-input slice in int32 and
+// rescale once by scale(row) * dx(token); Q2_K/Q3_K/Q6_K (per-16 scales)
+// rescale every k16 slice.  The min terms are subtracted once per 32 inputs.
+//   Launch: grid (ceil(n_out/64), ceil(ntok/TOK)), block 128.  n_in % 256 == 0.
 // In the compute_61 PTX the body is empty; the host only launches it on sm_80+.
 #define TC_ROWS 64
-#define TC_TOK  32
+#define TC_TOK(KIND) ((KIND) == 2 ? 32 : 64)      // tokens per block
 #define TC_LD   68                                   // ints per row: 256 B + 16 B pad
 
 __device__ __forceinline__ void mma_s8_16816(int& c0, int& c1, int& c2, int& c3, int a0, int a1, int b0) {
@@ -869,6 +870,16 @@ __device__ __forceinline__ void mma_s8_16816(int& c0, int& c1, int& c2, int& c3,
 #endif
 }
 
+// c += A * B (int32 accumulate)
+__device__ __forceinline__ void mma_s8_16816_acc(int& c0, int& c1, int& c2, int& c3, int a0, int a1, int b0) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                 : "r"(a0), "r"(a1), "r"(b0));
+#endif
+}
+
 
 // KIND: 2 = Q2_K, 3 = Q3_K, 4 = Q4_K, 5 = Q5_K, 6 = Q6_K, 8 = Q8_0, 40 = Q4_0, 41 = Q4_1,
 // 50 = Q5_0, 51 = Q5_1
@@ -876,39 +887,65 @@ template <int KIND>
 __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int n_in, int n_out,
                                            const i8* Xq, const float2* Xd, float* Y, int ntok) {
 #if __CUDA_ARCH__ >= 800
+    constexpr int TOK = TC_TOK(KIND), NJ = TOK / 8;
+    constexpr bool PER32 = !(KIND == 2 || KIND == 3 || KIND == 6);
+    constexpr bool HASMIN = KIND == 4 || KIND == 5 || KIND == 41 || KIND == 51;
     __shared__ __align__(16) int    ws[TC_ROWS][TC_LD];
     __shared__ float                wd[TC_ROWS][16];    // scale per 16 inputs
     __shared__ float                wm[TC_ROWS][8];     // min per 32 inputs (K-quants with mins)
-    __shared__ __align__(16) int    xs[TC_TOK][TC_LD];
-    __shared__ float2               xd[TC_TOK][8];      // (dx, sum x) per 32 inputs
+    __shared__ __align__(16) int    xs[TOK][TC_LD];
+    __shared__ float2               xd[TOK][8];         // (dx, sum x) per 32 inputs
     __shared__ float                wm16[KIND == 2 ? TC_ROWS : 1][16];   // Q2_K: min per 16 inputs
-    __shared__ int                  xs16[KIND == 2 ? TC_TOK : 1][16];    // Q2_K: sum of int8 x per 16
+    __shared__ int                  xs16[KIND == 2 ? TOK : 1][16];       // Q2_K: sum of int8 x per 16
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3;
-    const int row0 = blockIdx.x * TC_ROWS, t0 = blockIdx.y * TC_TOK;
-    const int nt = min(TC_TOK, ntok - t0), nsb = n_in / 256, nint = n_in / 4, nblk = n_in / 32;
+    const int row0 = blockIdx.x * TC_ROWS, t0 = blockIdx.y * TOK;
+    const int nt = min(TOK, ntok - t0), nsb = n_in / 256, nint = n_in / 4, nblk = n_in / 32;
     const int dr = tid >> 1, dh = tid & 1;            // decoder: row, half of the super-block
     const u8* wrow = W + (long long)min(row0 + dr, n_out - 1) * row_bytes;
-    float acc[4][4];
+    float acc[NJ][4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < NJ; ++j)
 #pragma unroll
         for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
 
+    // X of the next super-block is prefetched into registers while the current
+    // one is decoded and multiplied (hides the global-load latency).
+    constexpr int XPT = TOK * 64 / 128, DPT = TOK * 8 / 128;
+    int xr[XPT];
+    float2 dq[DPT];
+    const int* Xi = reinterpret_cast<const int*>(Xq);
+    auto load_x = [&](int bb) {
+#pragma unroll
+        for (int k = 0; k < XPT; ++k) {
+            int idx = tid + 128 * k, t = idx >> 6, i = idx & 63;
+            xr[k] = t < nt ? Xi[(long long)(t0 + t) * nint + bb * 64 + i] : 0;
+        }
+#pragma unroll
+        for (int k = 0; k < DPT; ++k) {
+            int idx = tid + 128 * k, t = idx >> 3, j = idx & 7;
+            dq[k] = t < nt ? Xd[(long long)(t0 + t) * nblk + bb * 8 + j] : make_float2(0.0f, 0.0f);
+        }
+    };
+    load_x(0);
+
     for (int b = 0; b < nsb; ++b) {
         __syncthreads();
-        // ---- stage X: 32 tokens x 64 ints, and (dx, sum) of 8 blocks
-        for (int idx = tid; idx < TC_TOK * 64; idx += blockDim.x) {
-            int t = idx >> 6, i = idx & 63;
-            xs[t][i] = t < nt ? reinterpret_cast<const int*>(Xq)[(long long)(t0 + t) * nint + b * 64 + i] : 0;
+        // ---- stage X: TOK tokens x 64 ints, and (dx, sum) of 8 blocks
+#pragma unroll
+        for (int k = 0; k < XPT; ++k) {
+            int idx = tid + 128 * k;
+            xs[idx >> 6][idx & 63] = xr[k];
         }
-        for (int idx = tid; idx < TC_TOK * 8; idx += blockDim.x) {
-            int t = idx >> 3, j = idx & 7;
-            xd[t][j] = t < nt ? Xd[(long long)(t0 + t) * nblk + b * 8 + j] : make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int k = 0; k < DPT; ++k) {
+            int idx = tid + 128 * k;
+            xd[idx >> 3][idx & 7] = dq[k];
         }
+        if (b + 1 < nsb) load_x(b + 1);
         if (KIND == 2) {                                 // per-16 sums of the int8 activations
             __syncthreads();
-            for (int idx = tid; idx < TC_TOK * 16; idx += blockDim.x) {
+            for (int idx = tid; idx < TOK * 16; idx += blockDim.x) {
                 int t = idx >> 4, k = idx & 15, s = 0;
 #pragma unroll
                 for (int u = 0; u < 4; ++u) s = __dp4a(xs[t][4 * k + u], 0x01010101, s);
@@ -1048,14 +1085,40 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
         }
         __syncthreads();
 
-        // ---- 16 k-slices of 16 inputs
         const int ra = 16 * warp + g, rb = ra + 8;
+        if (PER32) {
+            // ---- 8 slices of 32 inputs: two chained k16 mma, one rescale
+#pragma unroll 2
+            for (int kp = 0; kp < 8; ++kp) {
+                const int a0 = ws[ra][kp * 8 + tq], a1 = ws[rb][kp * 8 + tq];
+                const int a2 = ws[ra][kp * 8 + 4 + tq], a3 = ws[rb][kp * 8 + 4 + tq];
+                const float sa = wd[ra][2 * kp], sb = wd[rb][2 * kp];
+                const float ma = HASMIN ? wm[ra][kp] : 0.0f, mb = HASMIN ? wm[rb][kp] : 0.0f;
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    const int tA = 8 * j + 2 * tq;
+                    int c0, c1, c2, c3;
+                    mma_s8_16816(c0, c1, c2, c3, a0, a1, xs[8 * j + g][kp * 8 + tq]);
+                    mma_s8_16816_acc(c0, c1, c2, c3, a2, a3, xs[8 * j + g][kp * 8 + 4 + tq]);
+                    const float2 xa = xd[tA][kp], xb = xd[tA + 1][kp];
+                    acc[j][0] += sa * xa.x * (float)c0;
+                    acc[j][1] += sa * xb.x * (float)c1;
+                    acc[j][2] += sb * xa.x * (float)c2;
+                    acc[j][3] += sb * xb.x * (float)c3;
+                    if (HASMIN) {
+                        acc[j][0] -= ma * xa.y; acc[j][1] -= ma * xb.y;
+                        acc[j][2] -= mb * xa.y; acc[j][3] -= mb * xb.y;
+                    }
+                }
+            }
+        } else {
+        // ---- 16 k-slices of 16 inputs (per-16 scales)
 #pragma unroll 4
         for (int kb = 0; kb < 16; ++kb) {
             int a0 = ws[ra][kb * 4 + tq], a1 = ws[rb][kb * 4 + tq];
             float sa = wd[ra][kb], sb = wd[rb][kb];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < NJ; ++j) {
                 int tA = 8 * j + 2 * tq;
                 int c0, c1, c2, c3;
                 mma_s8_16816(c0, c1, c2, c3, a0, a1, xs[8 * j + g][kb * 4 + tq]);
@@ -1068,7 +1131,7 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
             if (KIND == 2) {                             // - dmin * m * sum(x) per 16 inputs
                 float ma = wm16[ra][kb], mb = wm16[rb][kb];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < NJ; ++j) {
                     int tA = 8 * j + 2 * tq;
                     float sxa = xd[tA][kb >> 1].x * (float)xs16[tA][kb];
                     float sxb = xd[tA + 1][kb >> 1].x * (float)xs16[tA + 1][kb];
@@ -1076,24 +1139,13 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
                     acc[j][2] -= mb * sxa; acc[j][3] -= mb * sxb;
                 }
             }
-            if (KIND == 4 || KIND == 5 || KIND == 41 || KIND == 51) {
-                if (kb & 1) {
-                    float ma = wm[ra][kb >> 1], mb = wm[rb][kb >> 1];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        int tA = 8 * j + 2 * tq;
-                        float sxa = xd[tA][kb >> 1].y, sxb = xd[tA + 1][kb >> 1].y;
-                        acc[j][0] -= ma * sxa; acc[j][1] -= ma * sxb;
-                        acc[j][2] -= mb * sxa; acc[j][3] -= mb * sxb;
-                    }
-                }
-            }
+        }
         }
     }
     // ---- store: c0/c1 -> row ra, tokens tA/tA+1; c2/c3 -> row rb
     const int ra = row0 + 16 * warp + g, rb = ra + 8;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < NJ; ++j) {
         int tA = 8 * j + 2 * tq;
         if (tA < nt) {
             if (ra < n_out) Y[(long long)(t0 + tA) * n_out + ra] = acc[j][0];

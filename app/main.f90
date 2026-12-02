@@ -23,7 +23,7 @@ program fortinfer_cli
 
   ! defaults
   model_path = ''; prompt = ''; system_prompt = ''
-  n_predict = 128; ctx = 2048; top_k = 40; ngl = 0; n_batch = 64
+  n_predict = 128; ctx = 2048; top_k = 40; ngl = 0; n_batch = 512
   temp = 0.8_sp; top_p = 0.9_sp
   chat = .false.; interactive = .false.; info = .false.; tokenize_only = .false.; no_bos = .false.; seed_set = .false.
   seed = 0
@@ -285,7 +285,7 @@ contains
       '      --top-k K        top-k sampling, 0 = off (default 40)', &
       '  -ngl, --gpu-layers N offload the last N layers to an NVIDIA GPU', &
       '                       (-1 = all layers + output head; default 0 = CPU)', &
-      '  -b, --batch N        prompt tokens per prefill pass (default 64, 1 = off)', &
+      '  -b, --batch N        prompt tokens per prefill pass (default 512, 1 = off)', &
       '  --no-mmq             GPU prefill in FP32 instead of int8 (tensor cores / dp4a)', &
       '  --no-tc              no tensor cores (sm_80+): dp4a int8 prefill, FP32 attention', &
       '  --kv-f32             fp32 GPU KV cache (default fp16: half the VRAM)', &

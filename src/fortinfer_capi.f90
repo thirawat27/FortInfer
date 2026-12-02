@@ -33,7 +33,7 @@ module fortinfer_capi
     type(sampler_t)       :: smp
     type(gpu_model_t)     :: gpu
     type(batch_state_t)   :: batch
-    integer :: n_batch = 64                     !< prompt tokens per prefill pass (1 = token by token)
+    integer :: n_batch = 512                    !< prompt tokens per prefill pass (1 = token by token)
     integer :: n_gpu_layers = 0                 !< layers actually offloaded
     integer :: n_past = 0                       !< KV-cache positions filled by the last generate
     !> context shift: when the cache is full, keep the first n_keep positions and
