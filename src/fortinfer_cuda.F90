@@ -177,6 +177,7 @@ module fortinfer_cuda
                  k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, &
                  k_attn_part, k_attn_combine
   integer, parameter :: att_chunk = 256   !< = ATT_CHUNK in gpu/kernels.cu
+  integer, parameter :: att_gmax  = 8     !< = ATT_GMAX: query heads per attention block
   !> int8 activation scratch for the dp4a (MMQ) prefill kernels: Xq (n_in, n_batch)
   !> int8 and Xd (n_in/32, n_batch) float2 (scale, sum); sized in gpu_offload.
   logical :: use_mmq = .true.
@@ -783,12 +784,19 @@ contains
     integer(c_int64_t), intent(in) :: q, kc, vc, att, o
     integer, intent(in) :: hd, nh, nkv, n_pos0, max_seq, ntok
     integer(c_int64_t), target :: a_q, a_k, a_v, a_a, a_o
-    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc, a_gb
+    integer :: gq
     a_q = q; a_k = kc; a_v = vc; a_a = att; a_o = o
     a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_nc = att_nchunk(max_seq)
-    call launch3(k_attn_part, att_nchunk(n_pos0 + ntok - 1), nh, ntok, 256, &
+    ! query heads per block: the largest divisor of the GQA ratio <= att_gmax
+    gq = nh / nkv
+    a_gb = min(gq, att_gmax)
+    do while (mod(gq, a_gb) /= 0)
+      a_gb = a_gb - 1
+    end do
+    call launch3(k_attn_part, att_nchunk(n_pos0 + ntok - 1), nh / a_gb, ntok, 256, &
                  [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
-                  c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc)])
+                  c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb)])
     call launch2(k_attn_combine, nh, ntok, hd, &
                  [c_loc(a_a), c_loc(a_o), c_loc(a_hd), c_loc(a_nh), c_loc(a_np), c_loc(a_nc)])
   end subroutine g_attention

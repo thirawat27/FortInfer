@@ -954,57 +954,84 @@ extern "C" __global__ void fi_rope(float* v, int hd, int nheads, int n_rot, int 
 //   acc = sum_t exp(s_t - m) v_t (unnormalised)
 #define ATT_CHUNK 256
 
-// Launch: grid (nchunks, nh, ntok), block 256; head_dim <= 256.
+// Launch: grid (nchunks, nh / gb, ntok), block 256; head_dim <= 256.
+// GQA: one block serves gb (<= ATT_GMAX) query heads that share a KV head, so
+// each K/V row of the chunk is read once for all of them.
 // Scores: one warp per position (lanes stride head_dim, K reads coalesced).
 // Values: blockDim/hd groups sum strided positions, then reduce in shared.
+#define ATT_GMAX 8
 extern "C" __global__ void fi_attn_part(const float* q, const float* kc, const float* vc, float* part,
-                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max) {
-    __shared__ float qs[256];
-    __shared__ float sc[ATT_CHUNK];
+                                        int hd, int nh, int nkv, int n_pos0, int nchunk_max, int gb) {
+    __shared__ float qs[ATT_GMAX][256];
+    __shared__ float sc[ATT_GMAX][ATT_CHUNK];
     __shared__ float red[256];
-    int c = blockIdx.x, h = blockIdx.y, k = blockIdx.z;
+    __shared__ float mxs[ATT_GMAX], sums[ATT_GMAX];
+    int c = blockIdx.x, h0 = blockIdx.y * gb, k = blockIdx.z;
     int n_pos = n_pos0 + k;
     int t0 = c * ATT_CHUNK;
     if (t0 >= n_pos) return;                        // beyond this token's causal window
     int nt = min(ATT_CHUNK, n_pos - t0);
-    int g = h / (nh / nkv);
+    int g = h0 / (nh / nkv);
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
-    const float* qh = q + ((long long)k * nh + h) * hd;
     float scale = rsqrtf((float)hd);
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = qh[d];
+    for (int j = 0; j < gb; ++j)
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[j][d] = q[((long long)k * nh + h0 + j) * hd + d];
     __syncthreads();
 
     for (int i = warp; i < nt; i += nwarp) {
         const float* kp = kc + ((long long)(t0 + i) * nkv + g) * hd;
-        float s = 0.0f;
-        for (int d = lane; d < hd; d += 32) s += qs[d] * kp[d];
-        s = warp_sum(s);
-        if (lane == 0) sc[i] = s * scale;
+        float s[ATT_GMAX];                          // fixed-bound unrolled loops keep s[] in registers
+#pragma unroll
+        for (int j = 0; j < ATT_GMAX; ++j) s[j] = 0.0f;
+        for (int d = lane; d < hd; d += 32) {
+            float kv = kp[d];
+#pragma unroll
+            for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) s[j] += qs[j][d] * kv;
+        }
+#pragma unroll
+        for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) {
+            float r = warp_sum(s[j]);
+            if (lane == 0) sc[j][i] = r * scale;
+        }
     }
     __syncthreads();
-    float mx = -3.402823e38f;
-    for (int i = threadIdx.x; i < nt; i += blockDim.x) mx = fmaxf(mx, sc[i]);
-    mx = block_reduce(mx, 1);
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < nt; i += blockDim.x) {
-        float e = expf(sc[i] - mx);
-        sc[i] = e;
-        sum += e;
+    for (int j = 0; j < gb; ++j) {                  // per-head softmax numerators
+        float mx = -3.402823e38f;
+        for (int i = threadIdx.x; i < nt; i += blockDim.x) mx = fmaxf(mx, sc[j][i]);
+        mx = block_reduce(mx, 1);
+        float sum = 0.0f;
+        for (int i = threadIdx.x; i < nt; i += blockDim.x) {
+            float e = expf(sc[j][i] - mx);
+            sc[j][i] = e;
+            sum += e;
+        }
+        sum = block_reduce(sum, 0);                 // also orders the sc[] writes
+        if (threadIdx.x == 0) { mxs[j] = mx; sums[j] = sum; }
     }
-    sum = block_reduce(sum, 0);                     // also orders the sc[] writes
 
     int ngrp = blockDim.x / hd, grp = threadIdx.x / hd, d = threadIdx.x % hd;
-    float acc = 0.0f;
+    float acc[ATT_GMAX];
+#pragma unroll
+    for (int j = 0; j < ATT_GMAX; ++j) acc[j] = 0.0f;
     if (grp < ngrp)
-        for (int i = grp; i < nt; i += ngrp) acc += sc[i] * vc[((long long)(t0 + i) * nkv + g) * hd + d];
-    if (grp < ngrp) red[threadIdx.x] = acc;
-    __syncthreads();
-    float* P = part + (((long long)k * nh + h) * nchunk_max + c) * (hd + 2);
-    if (grp == 0) {
-        for (int p = 1; p < ngrp; ++p) acc += red[p * hd + d];
-        P[2 + d] = acc;
+        for (int i = grp; i < nt; i += ngrp) {
+            float v = vc[((long long)(t0 + i) * nkv + g) * hd + d];
+#pragma unroll
+            for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) acc[j] += sc[j][i] * v;
+        }
+#pragma unroll
+    for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) {
+        __syncthreads();
+        if (grp < ngrp) red[threadIdx.x] = acc[j];
+        __syncthreads();
+        float* P = part + (((long long)k * nh + h0 + j) * nchunk_max + c) * (hd + 2);
+        if (grp == 0) {
+            float a = acc[j];
+            for (int p = 1; p < ngrp; ++p) a += red[p * hd + d];
+            P[2 + d] = a;
+        }
+        if (threadIdx.x == 0) { P[0] = mxs[j]; P[1] = sums[j]; }
     }
-    if (threadIdx.x == 0) { P[0] = mx; P[1] = sum; }
 }
 
 // Merge the chunks of fi_attn_part.  Launch: grid (nh, ntok), block hd.
