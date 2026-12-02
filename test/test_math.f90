@@ -4,7 +4,8 @@ program test_math
   use fortinfer_math
   use fortinfer_sampler, only: sort_desc
   use fortinfer_cuda, only: gpu_init, gpu_matmul_host, gpu_set_mmq, gpu_set_tc, gpu_has_tc, &
-                            gpu_model_t, gpu_alloc, gpu_upload_vec, gpu_download_vec, gpu_kv_shift
+                            gpu_model_t, gpu_alloc, gpu_upload_vec, gpu_download_vec, gpu_kv_shift, &
+                            gpu_attention_host
   use fortinfer_transformer, only: kv_shift
   implicit none
 
@@ -25,6 +26,7 @@ program test_math
   call test_sort()
   call test_gpu_kernels()
   call test_kv_shift()
+  call test_gpu_attention()
 
   if (failures > 0) then
     print '(i0,a)', failures, ' test(s) FAILED'
@@ -232,6 +234,50 @@ contains
     call check('kv_shift GPU values', maxval(abs(reshape(vg(hd * nkv * n_keep + 1:hd * nkv * (ns - d)), &
                [hd, nkv, ns - d - n_keep]) - vr(:, :, n_keep + d + 1:ns))) == 0.0_sp)
   end subroutine test_kv_shift
+
+  !> GPU attention kernels against CPU attention_gqa: decode (1 token) and
+  !> prefill chunks crossing the 256-position chunk boundary, fp32 and fp16
+  !> cache, tiled FP32 and tensor-core (mma f16) prefill, head_dim 64 and 128,
+  !> GQA ratio 4.
+  subroutine test_gpu_attention()
+    integer, parameter :: nh = 8, nkv = 2, pos0 = 300
+    integer, parameter :: hds(2) = [64, 128], ntoks(3) = [1, 37, 64]
+    real(sp), allocatable :: q(:,:,:), k(:,:,:), v(:,:,:), o(:,:,:), ref(:,:,:), att(:,:)
+    integer :: ih, it, t, hd, ntok, npos, mode
+    logical :: ok
+    character(len=:), allocatable :: msg
+    character(len=64) :: name
+    real(sp) :: err, tol
+
+    call gpu_init(ok, msg)
+    if (.not. ok) return
+    do ih = 1, 2
+      hd = hds(ih)
+      do it = 1, 3
+        ntok = ntoks(it); npos = pos0 + ntok
+        allocate(q(hd, nh, ntok), k(hd, nkv, npos), v(hd, nkv, npos), o(hd, nh, ntok), &
+                 ref(hd, nh, ntok), att(npos, nh))
+        call random_number(q); call random_number(k); call random_number(v)
+        q = 4 * q - 2; k = 2 * k - 1; v = 2 * v - 1       ! peaked enough softmax
+        do t = 1, ntok
+          call attention_gqa(q(:, :, t), k, v, hd, nh, nkv, npos, pos0 + t, att, ref(:, :, t))
+        end do
+        do mode = 1, 3                       ! 1 fp32, 2 fp16 FP32-cores, 3 fp16 tensor cores
+          if (mode == 3 .and. (.not. gpu_has_tc() .or. ntok == 1)) cycle
+          call gpu_set_tc(mode == 3)
+          call gpu_attention_host(q, k, v, pos0, mode >= 2, o)
+          err = maxval(abs(o - ref))
+          tol = merge(1e-4_sp, 4e-3_sp, mode == 1)
+          write (name, '(a,i0,a,i0,a,a)') 'attention hd ', hd, ' ntok ', ntok, ' ', &
+            trim(merge('fp32 kv    ', 'fp16 kv    ', mode == 1)) // merge(' mma', '    ', mode == 3)
+          call check(trim(name), err < tol)
+          if (err >= tol) print '(a,es10.3)', '        max err ', err
+        end do
+        deallocate(q, k, v, o, ref, att)
+      end do
+    end do
+    call gpu_set_tc(.true.)
+  end subroutine test_gpu_attention
 
   !> Random weight matrix of type gt with sane fp16 scales (|d| ~ 1e-3).
   subroutine random_matrix(gt, n_in, n_out, r, m)

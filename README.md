@@ -33,7 +33,8 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
   Interactive multi-turn mode (`-i`) keeps earlier turns in the KV cache. When
   the context (`-c`) is full it shifts like llama.cpp: it keeps the system
   message (at least 4 tokens), drops the oldest half of the rest, and re-rotates
-  the cached keys, so the chat continues without recomputation.
+  the cached keys, so the chat continues without recomputation. Plain
+  generation shifts too: it keeps the prompt if it fits in a quarter of `-c`.
 - **CPU:** `pure`/`elemental` kernels with `do concurrent`. Mat-vec and mat-mul
   rows are split across OpenMP threads, and K-quant kernels are fused
   (dequantize and dot in one pass).
@@ -44,6 +45,13 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
   - Prefill uses int8 mat-mul in the MMQ style (Q8_0, Q4_K, Q5_K, Q6_K): tensor
     cores (`mma.sync` m16n8k16 s8) on sm_80+ (Ampere/Ada/Hopper), `dp4a` on
     older GPUs. Both PTX images are embedded; the right one is picked at run time.
+  - Attention is split-K flash-decoding (chunks of 256 positions with an online
+    softmax, merged by a second kernel). GQA heads that share a KV head are
+    computed in one block.
+  - Prefill attention runs on tensor cores (FlashAttention-2 style, `mma.sync`
+    f16, head_dim 64/128, sm_80+). Other cases use FP32 K/V tiles.
+  - The KV cache is fp16 (`--kv-f32` for fp32). RoPE cos/sin are computed once
+    per forward pass, not once per layer.
 - **Batched prefill:** each prompt chunk goes through one mat-mul per weight,
   on both CPU and GPU (`--batch`, default 64).
 - **C API:** `fortinfer_create`, `fortinfer_generate` and `fortinfer_destroy`
@@ -91,14 +99,15 @@ fortinfer -m model.gguf [-p prompt] [options]
       --top-k K        top-k sampling, 0 = off (default 40)
   -ngl, --gpu-layers N offload the last N layers to the GPU (-1 = all + output head)
   -b, --batch N        prompt tokens per prefill pass (default 64, 1 = off)
-      --no-tc          GPU prefill with dp4a instead of int8 tensor cores
+      --no-tc          no tensor cores: int8 prefill with dp4a, attention in FP32
       --no-mmq         GPU prefill in FP32 instead of int8 (tensor cores / dp4a)
+      --kv-f32         fp32 GPU KV cache (default fp16: half the VRAM)
   -s, --seed S         RNG seed
       --chat           wrap the prompt in the model's chat template
       --system TEXT    system message for --chat
   -i, --interactive    multi-turn chat on stdin, KV cache kept between turns
                        (-p = first message; /reset, /exit)
-      --no-shift       with -i: start over when the context is full
+      --no-shift       when the context is full: stop (with -i: start over)
                        instead of a context shift
       --info           print model hyper-parameters
       --tokenize       print prompt token ids and exit
@@ -137,6 +146,17 @@ Measured on a Ryzen 7 8845HS (16 threads) and an RTX 4050 Laptop GPU (6 GB), gre
 Decode speed varies between runs on the laptop GPU (clocks/power); prefill
 modes produce identical greedy output.
 
+Long context, Qwen3-0.6B Q8_0 on the GPU (`-ngl -1`, fp16 KV):
+
+| Prompt | Prompt tok/s | Decode tok/s | VRAM |
+|---|---|---|---|
+| 2.5k tokens (`-c 4096`) | 3303 | 111 | 1.04 GiB |
+| 7.5k tokens (`-c 8192`) | 2252 | 70 | 1.49 GiB |
+| 15k tokens (`-c 16384`) | 1472 | 45 | 2.38 GiB |
+
+Before the attention rewrite, the 2.5k prompt ran at 596 / 39 tok/s, and
+`-c 16384` needed 4.2 GiB. Typhoon 2.5 4B at 2.5k context: 644 / 37 tok/s.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full measurements.
 
 ## Layout
@@ -165,8 +185,9 @@ docs/ARCHITECTURE.md         design, measurements, known limitations
   multimodal models are not.
 - IQ* quantization types are not supported.
 - RoPE YaRN / LongRoPE scaling is not implemented (linear scaling is).
-- Context shift forgets the dropped turns; there is no summarisation.
-  Without `-i`, generation stops at the context end.
+- Context shift forgets the dropped tokens; there is no summarisation.
+- Tensor-core attention needs head_dim 64 or 128 and the fp16 KV cache. Other
+  cases fall back to FP32 tiles, which are about 5× slower on long prompts.
 - The GPU backend is NVIDIA only (CUDA driver API). AMD and Intel GPUs fall back
   to the CPU.
 - One engine per process; a C handle is not thread-safe.

@@ -4,7 +4,7 @@ program fortinfer_cli
   use fortinfer_types
   use fortinfer_capi
   use fortinfer_os, only: os_argument, os_console_utf8, os_read_line
-  use fortinfer_cuda, only: gpu_set_mmq, gpu_set_tc
+  use fortinfer_cuda, only: gpu_set_mmq, gpu_set_tc, gpu_set_kv_f16
   use fortinfer_tokenizer, only: tokenizer_chat, tokenizer_chat_next, chat_names
   use fortinfer_sampler, only: sampler_seed
   implicit none
@@ -47,6 +47,7 @@ program fortinfer_cli
     case ('-b', '--batch');     n_batch = to_int(next_arg())
     case ('--no-mmq');          call gpu_set_mmq(.false.)
     case ('--no-tc');           call gpu_set_tc(.false.)
+    case ('--kv-f32');          call gpu_set_kv_f16(.false.)
     case ('--chat');            chat = .true.
     case ('-i', '--interactive'); interactive = .true.; chat = .true.
     case ('--no-shift');        shift_on = .false.
@@ -285,7 +286,8 @@ contains
       '                       (-1 = all layers + output head; default 0 = CPU)', &
       '  -b, --batch N        prompt tokens per prefill pass (default 64, 1 = off)', &
       '  --no-mmq             GPU prefill in FP32 instead of int8 (tensor cores / dp4a)', &
-      '  --no-tc              int8 prefill with dp4a instead of tensor cores (sm_80+)', &
+      '  --no-tc              no tensor cores (sm_80+): dp4a int8 prefill, FP32 attention', &
+      '  --kv-f32             fp32 GPU KV cache (default fp16: half the VRAM)', &
       '  -s, --seed S         RNG seed (default: clock)', &
       '      --chat           wrap prompt in the model chat template (chatml / llama3 /', &
       '                       llama2 / zephyr / gemma, from tokenizer.chat_template)', &

@@ -385,7 +385,7 @@ contains
     real(sp), allocatable :: xs(:)
     integer :: k, tid, nt, chunk, j0, j1
 
-    if (w%gtype == ggml_q4_k) then
+    if (any(w%gtype == [ggml_q4_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
       allocate(xs(w%n_in / 32))
       do k = 1, size(xs)
         xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
@@ -419,6 +419,14 @@ contains
       call matvec_q4_k(w%q(:, j0:j1), w%n_in, x, xs, y)
     case (ggml_q6_k)
       call matvec_q6_k(w%q(:, j0:j1), w%n_in, x, y)
+    case (ggml_q4_0)
+      call matvec_q4x(w%q(:, j0:j1), w%n_in, 18, 2, 8, .false., x, xs, y)
+    case (ggml_q4_1)
+      call matvec_q4x(w%q(:, j0:j1), w%n_in, 20, 4, 0, .true., x, xs, y)
+    case (ggml_q5_0)
+      call matvec_q5x(w%q(:, j0:j1), w%n_in, 22, 2, 16, .false., x, xs, y)
+    case (ggml_q5_1)
+      call matvec_q5x(w%q(:, j0:j1), w%n_in, 24, 4, 0, .true., x, xs, y)
     case default
       call matvec_q(w%q(:, j0:j1), w%gtype, w%n_in, x, y)
     end select
@@ -483,6 +491,80 @@ contains
       y(j) = acc
     end do
   end subroutine matvec_q8_0
+
+  !> Q4_0 / Q4_1: 32-weight blocks of bb bytes; fp16 d (and fp16 m when has_m),
+  !> 16 bytes of nibbles at offset qo (low nibble = weight l, high = l + 16).
+  !> w = d (q - off) + m, so the block contributes d sum(q x) + (m - d off) xs(b),
+  !> with xs(b) = sum of x over block b.
+  pure subroutine matvec_q4x(q, n_in, bb, qo, off, has_m, x, xs, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in, bb, qo, off
+    logical,     intent(in)  :: has_m
+    real(sp),    intent(in)  :: x(:), xs(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, l, o, xo, nb
+    real(sp)     :: acc, s, d, m
+
+    ! The nibble ops stay in int8 (no widening to int32), which vectorizes better.
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, acc, s, d, m) &
+        shared(q, x, xs, y, nb, bb, qo, off, has_m)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * bb; xo = b * 32
+        d = f16_bytes(q(o + 1, j), q(o + 2, j))
+        m = 0.0_sp
+        if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
+        s = 0.0_sp
+        do l = 1, 16
+          s = s + real(iand(q(o + qo + l, j), 15_i8), sp) * x(xo + l) &
+                + real(ishft(q(o + qo + l, j), -4), sp) * x(xo + 16 + l)
+        end do
+        acc = acc + d * s + (m - d * real(off, sp)) * xs(b + 1)
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q4x
+
+  !> Q5_0 / Q5_1: like matvec_q4x plus a 32-bit qh word at offset qo (bit l-1 is
+  !> the fifth bit of weight l); the nibbles follow at qo + 4.
+  pure subroutine matvec_q5x(q, n_in, bb, qo, off, has_m, x, xs, y)
+    integer(i8), intent(in)  :: q(:,:)
+    integer,     intent(in)  :: n_in, bb, qo, off
+    logical,     intent(in)  :: has_m
+    real(sp),    intent(in)  :: x(:), xs(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, l, o, xo, nb
+    integer(i32) :: qh
+    real(sp)     :: acc, s, d, m, h
+
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, qh, acc, s, d, m, h) &
+        shared(q, x, xs, y, nb, bb, qo, off, has_m)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * bb; xo = b * 32
+        d = f16_bytes(q(o + 1, j), q(o + 2, j))
+        m = 0.0_sp
+        if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
+        qh = ior(ior(iand(int(q(o + qo + 1, j), i32), 255_i32), ishft(iand(int(q(o + qo + 2, j), i32), 255_i32), 8)), &
+                 ior(ishft(iand(int(q(o + qo + 3, j), i32), 255_i32), 16), ishft(int(q(o + qo + 4, j), i32), 24)))
+        s = 0.0_sp
+        do l = 1, 16
+          s = s + real(iand(q(o + qo + 4 + l, j), 15_i8), sp) * x(xo + l) &
+                + real(ishft(q(o + qo + 4 + l, j), -4), sp) * x(xo + 16 + l)
+        end do
+        ! fifth bits: + 16 x(l) where bit l-1 of qh is set
+        h = 0.0_sp
+        do l = 1, 32
+          h = h + merge(x(xo + l), 0.0_sp, btest(qh, l - 1))
+        end do
+        s = s + 16.0_sp * h
+        acc = acc + d * s + (m - d * real(off, sp)) * xs(b + 1)
+      end do
+      y(j) = acc
+    end do
+  end subroutine matvec_q5x
 
   !> Q4_K: 256-element super-blocks, 8 sub-blocks with 6-bit scale/min.
   !> xs(k) = sum of x over 32-element group k (shared by all rows).
@@ -644,7 +726,11 @@ contains
 
     n_tok = size(x, 2)
     bs = ggml_block_elems(gtype); bb = ggml_block_bytes(gtype)
-    if (bs == 1) then              ! F16 / BF16: decode in 32-element chunks
+    ! Small blocks (F16/BF16 elements, 32-weight blocks): dequantize 256 weights
+    ! per call so the per-call overhead is amortised like the K-quants.
+    if (bs < 256 .and. mod(n_in, 256) == 0) then
+      bb = bb * (256 / bs); bs = 256
+    else if (bs == 1) then
       bs = 32; bb = 64
     end if
     nb = n_in / bs

@@ -8,6 +8,7 @@
 module fortinfer_transformer
   use fortinfer_types
   use fortinfer_math
+  use omp_lib, only: omp_get_wtime   ! PROFTMP
   use fortinfer_cuda, only: gpu_model_t, gpu_layer_forward, gpu_output, gpu_upload_vec, gpu_download_vec, &
                             gpu_upload_mat, gpu_column, gpu_kv_shift
   implicit none
@@ -74,13 +75,16 @@ contains
     type(gpu_model_t), intent(in), optional :: gpu
     integer :: l, hd, nh, nkv, n_cpu
     logical :: use_gpu
+    real(8), save :: tp(5) = 0; integer, save :: ncall = 0; real(8) :: t0, t1   ! PROFTMP
 
     hd = cfg%head_dim; nh = cfg%n_heads; nkv = cfg%n_kv_heads
     use_gpu = .false.
     if (present(gpu)) use_gpu = gpu%active
     n_cpu = cfg%n_layers
     if (use_gpu) n_cpu = gpu%first_layer - 1
+    t0 = omp_get_wtime()   ! PROFTMP
     call embed_token(w%token_embd, token, s%x)
+    t1 = omp_get_wtime(); tp(1) = tp(1) + t1 - t0; t0 = t1   ! PROFTMP
 
     do l = 1, n_cpu
       associate (lw => w%layers(l))
@@ -104,8 +108,10 @@ contains
         s%key_cache  (:, :, pos + 1, l) = reshape(s%k, [hd, nkv])
         s%value_cache(:, :, pos + 1, l) = reshape(s%v, [hd, nkv])
 
+        t1 = omp_get_wtime(); tp(2) = tp(2) + t1 - t0; t0 = t1   ! PROFTMP
         call attention_gqa(s%q, s%key_cache(:, :, :, l), s%value_cache(:, :, :, l), &
                            hd, nh, nkv, cfg%max_seq, pos + 1, s%att, s%att_out)
+        t1 = omp_get_wtime(); tp(3) = tp(3) + t1 - t0; t0 = t1   ! PROFTMP
         call matvec(lw%wo, s%att_out, s%xb2)
         s%x = s%x + s%xb2
 
@@ -117,6 +123,7 @@ contains
         call matvec(lw%w_down, s%hb, s%xb2)
         s%x = s%x + s%xb2
       end associate
+      t1 = omp_get_wtime(); tp(2) = tp(2) + t1 - t0; t0 = t1   ! PROFTMP
     end do
 
     if (use_gpu) then
@@ -139,6 +146,9 @@ contains
         call matvec(w%output, s%xb, s%logits)
       end if
     end if
+    t1 = omp_get_wtime(); tp(4) = tp(4) + t1 - t0; ncall = ncall + 1   ! PROFTMP
+    if (mod(ncall, 64) == 0) write(0, '(a,4f9.2)') 'PROF ms/tok embd layers attn head:', tp(1:4) / 64 * 1d3   ! PROFTMP
+    if (mod(ncall, 64) == 0) tp = 0   ! PROFTMP
   end subroutine forward
 
   !> Prefill: run tokens(1:n) at positions pos0 .. pos0+n-1 (0-based) through

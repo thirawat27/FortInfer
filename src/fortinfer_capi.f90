@@ -125,6 +125,7 @@ contains
           e%gpu_status = 'CUDA ' // gpu_device_name() // ': ' // trim(buf)
           if (e%gpu%output_on_gpu) e%gpu_status = e%gpu_status // ', output head on GPU'
           if (gpu_has_tc()) e%gpu_status = e%gpu_status // ', int8 tensor cores'
+          e%gpu_status = e%gpu_status // merge(', KV fp16', ', KV fp32', e%gpu%kv_es == 2)
         else
           e%gpu_status = 'CPU (GPU unavailable: ' // gmsg // ')'
         end if

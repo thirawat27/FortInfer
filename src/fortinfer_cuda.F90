@@ -175,7 +175,14 @@ module fortinfer_cuda
   type(c_ptr) :: k_matvec, k_matvec_q4k, k_matvec_q6k, k_matmul, k_matmul_q4k, k_matmul_q6k, &
                  k_quantize_q8, k_mmq_q4k, k_mmq_q6k, k_mmq_q5k, k_mmq_q8_0, k_matvec_q8_0, k_matvec_q5k, &
                  k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_rope, &
-                 k_attn_part, k_attn_combine
+                 k_attn_part, k_attn_part_tile, k_attn_combine, &
+                 k_attn_part_h, k_attn_part_tile_h, k_rope_h, k_store_h, k_fa_tc64, k_fa_tc128, &
+                 k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1
+  !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
+  type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
+  !> GPU KV cache in fp16 (default, like llama.cpp: half the VRAM and half the
+  !> bytes read per decoded token); fp32 keeps it bit-compatible with the CPU path.
+  logical :: kv_f16 = .true.
   integer, parameter :: att_chunk = 256   !< = ATT_CHUNK in gpu/kernels.cu
   integer, parameter :: att_gmax  = 8     !< = ATT_GMAX: query heads per attention block
   !> int8 activation scratch for the dp4a (MMQ) prefill kernels: Xq (n_in, n_batch)
@@ -211,6 +218,9 @@ module fortinfer_cuda
     type(gpu_mat_t)    :: output
     integer(c_int64_t) :: output_norm = 0
     integer(c_int64_t) :: rope_ff = 0     !< rope_freqs divisors (0 = none)
+    integer :: kv_es = 4                  !< bytes per KV-cache element (2 = fp16, 4 = fp32)
+    integer(c_int64_t) :: kst = 0, vst = 0 !< fp32 staging of new K/V rows (fp16 cache only)
+    integer(c_int64_t) :: rope_cs = 0     !< RoPE cos/sin table (2, n_rot/2, n_batch), per forward pass
     integer :: n_batch = 1                !< token columns in the activation buffers
     !> activations, column k = token k: x/xb/xb2 (dim, n_batch), hb/hb2 (hidden, n_batch),
     !> q/att_out (q_dim, n_batch), att = split-K attention partials
@@ -221,6 +231,7 @@ module fortinfer_cuda
 
   public :: gpu_init, gpu_device_name, gpu_offload, gpu_layer_forward, gpu_output, gpu_free, gpu_kv_shift, gpu_alloc
   public :: gpu_upload_vec, gpu_download_vec, gpu_upload_mat, gpu_column, gpu_set_mmq, gpu_set_tc, gpu_has_tc, gpu_matmul_host
+  public :: gpu_set_kv_f16, gpu_attention_host
 
 contains
 
@@ -285,6 +296,10 @@ contains
     if (.not. get_fn('fi_mmq_q8_0', k_mmq_q8_0, msg)) return
     if (.not. get_fn('fi_matvec_q8_0', k_matvec_q8_0, msg)) return
     if (.not. get_fn('fi_matvec_q5k', k_matvec_q5k, msg)) return
+    if (.not. get_fn('fi_matvec_q4_0', k_mv32(ggml_q4_0), msg)) return
+    if (.not. get_fn('fi_matvec_q4_1', k_mv32(ggml_q4_1), msg)) return
+    if (.not. get_fn('fi_matvec_q5_0', k_mv32(ggml_q5_0), msg)) return
+    if (.not. get_fn('fi_matvec_q5_1', k_mv32(ggml_q5_1), msg)) return
     if (.not. get_fn('fi_add_bias', k_add_bias, msg)) return
     if (.not. get_fn('fi_rmsnorm', k_rmsnorm, msg)) return
     if (.not. get_fn('fi_rmsnorm_heads', k_rmsnorm_heads, msg)) return
@@ -292,12 +307,25 @@ contains
     if (.not. get_fn('fi_swiglu', k_swiglu, msg)) return
     if (.not. get_fn('fi_rope', k_rope, msg)) return
     if (.not. get_fn('fi_attn_part', k_attn_part, msg)) return
+    if (.not. get_fn('fi_attn_part_tile', k_attn_part_tile, msg)) return
+    if (.not. get_fn('fi_attn_part_h', k_attn_part_h, msg)) return
+    if (.not. get_fn('fi_attn_part_tile_h', k_attn_part_tile_h, msg)) return
+    if (.not. get_fn('fi_rope_h', k_rope_h, msg)) return
+    if (.not. get_fn('fi_store_h', k_store_h, msg)) return
+    if (.not. get_fn('fi_rope_table', k_rope_table, msg)) return
+    if (.not. get_fn('fi_rope_cs', k_rope_cs, msg)) return
     if (.not. get_fn('fi_attn_combine', k_attn_combine, msg)) return
     if (have_tc) then
       if (.not. get_fn('fi_tc_q4k', k_tc_q4k, msg)) return
       if (.not. get_fn('fi_tc_q5k', k_tc_q5k, msg)) return
       if (.not. get_fn('fi_tc_q6k', k_tc_q6k, msg)) return
       if (.not. get_fn('fi_tc_q8_0', k_tc_q8_0, msg)) return
+      if (.not. get_fn('fi_tc_q4_0', k_tc_q4_0, msg)) return
+      if (.not. get_fn('fi_tc_q4_1', k_tc_q4_1, msg)) return
+      if (.not. get_fn('fi_tc_q5_0', k_tc_q5_0, msg)) return
+      if (.not. get_fn('fi_tc_q5_1', k_tc_q5_1, msg)) return
+      if (.not. get_fn('fi_fa_tc64', k_fa_tc64, msg)) return
+      if (.not. get_fn('fi_fa_tc128', k_fa_tc128, msg)) return
     end if
     initialised = .true.
     ok = .true.
@@ -484,12 +512,13 @@ contains
     ! --- size the request against free VRAM (keep 5% + 256 MiB headroom)
     call check(cuMemGetInfo(vfree, vtotal), 'cuMemGetInfo')
     budget = int(real(vfree, dp) * 0.95_dp, i64) - 268435456_i64
-    kv_bytes = 2_i64 * 4 * kv_dim * cfg%max_seq
+    g%kv_es = merge(2, 4, kv_f16)
+    kv_bytes = 2_i64 * g%kv_es * kv_dim * cfg%max_seq
     per_layer = kv_bytes + mat_bytes(w%layers(1)%wq) + mat_bytes(w%layers(1)%wk) + &
                 mat_bytes(w%layers(1)%wv) + mat_bytes(w%layers(1)%wo) + &
                 mat_bytes(w%layers(1)%w_gate) + mat_bytes(w%layers(1)%w_up) + &
                 mat_bytes(w%layers(1)%w_down) + 4_i64 * (2 * cfg%dim + 2 * q_dim + 2 * kv_dim)
-    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + att_floats) + &
+    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + att_floats + 2 * kv_dim) + &
                 4_i64 * cfg%vocab_size + &
                 int(nb, i64) * max_in * 5 / 4
     if (cfg%tied_embeddings) then
@@ -515,6 +544,11 @@ contains
     g%q       = dalloc(g, 4_i64 * nb * q_dim)
     g%att_out = dalloc(g, 4_i64 * nb * q_dim)
     g%att     = dalloc(g, 4_i64 * nb * att_floats)
+    g%rope_cs = dalloc(g, 4_i64 * nb * cfg%n_rot)
+    if (kv_f16) then
+      g%kst   = dalloc(g, 4_i64 * nb * kv_dim)
+      g%vst   = dalloc(g, 4_i64 * nb * kv_dim)
+    end if
     g%logits  = dalloc(g, 4_i64 * cfg%vocab_size)
     mmq_xq    = dalloc(g, int(nb, i64) * max_in)
     mmq_xd    = dalloc(g, int(nb, i64) * max_in / 4)       ! 8 bytes per 32 inputs
@@ -583,6 +617,12 @@ contains
 
   !> Choose the prefill mat-mul for Q4_K / Q6_K: int8 dp4a (default) or FP32.
   !> Use the tensor-core kernels for int8 prefill when the GPU has them (default on).
+  !> fp16 (default) or fp32 GPU KV cache; call before gpu_offload.
+  subroutine gpu_set_kv_f16(on)
+    logical, intent(in) :: on
+    kv_f16 = on
+  end subroutine gpu_set_kv_f16
+
   subroutine gpu_set_tc(on)
     logical, intent(in) :: on
     use_tc = on
@@ -629,7 +669,10 @@ contains
     a_w = m%ptr; a_rb = m%row_bytes; a_t = m%gtype; a_in = m%n_in; a_out = m%n_out
     a_x = x; a_y = y; a_n = n
     if (n > 1) then
-      if (use_mmq .and. mod(m%n_in, 256) == 0 .and. any(m%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q8_0])) then
+      ! int8 paths: dp4a and tensor cores for Q8_0 / K-quants; Q4_0..Q5_1 on tensor cores only
+      if (use_mmq .and. mod(m%n_in, 256) == 0 .and. &
+          (any(m%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q8_0]) .or. &
+           (have_tc .and. use_tc .and. any(m%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])))) then
         a_q = mmq_xq; a_d = mmq_xd               ! int8 X + dp4a kernels
         call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
                     [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
@@ -638,6 +681,10 @@ contains
           case (ggml_q4_k); fn = k_tc_q4k
           case (ggml_q5_k); fn = k_tc_q5k
           case (ggml_q6_k); fn = k_tc_q6k
+          case (ggml_q4_0); fn = k_tc_q4_0
+          case (ggml_q4_1); fn = k_tc_q4_1
+          case (ggml_q5_0); fn = k_tc_q5_0
+          case (ggml_q5_1); fn = k_tc_q5_1
           case default;     fn = k_tc_q8_0
           end select
           call launch2(fn, (m%n_out + 63) / 64, (n + 31) / 32, 128, &
@@ -683,6 +730,9 @@ contains
                   [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
     case (ggml_q8_0)
       call launch(k_matvec_q8_0, (m%n_out + 7) / 8, 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
+    case (ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1)
+      call launch(k_mv32(m%gtype), (m%n_out + 7) / 8, 256, &
                   [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y)])
     case default
       call launch(k_matvec, (m%n_out + 7) / 8, 256, &
@@ -756,20 +806,59 @@ contains
     call launch(k_swiglu, (n + 255) / 256, 256, [c_loc(a_g), c_loc(a_u), c_loc(a_n)])
   end subroutine g_swiglu
 
-  subroutine g_rope(v, hd, nheads, n_rot, pos0, theta, rope_type, ntok, ff)
+  subroutine g_rope(v, hd, nheads, n_rot, pos0, theta, rope_type, ntok, ff, f16)
     integer(c_int64_t), intent(in) :: v, ff
     integer,  intent(in) :: hd, nheads, n_rot, pos0, rope_type, ntok
     real(sp), intent(in) :: theta
+    logical,  intent(in), optional :: f16  !< v is fp16 (KV cache)
+    type(c_ptr) :: fn
     integer(c_int64_t), target :: a_v, a_ff
     integer(c_int), target :: a_hd, a_nh, a_rot, a_pos, a_neox, a_nt
     real(c_float),  target :: a_theta
     a_ff = ff
     a_v = v; a_hd = hd; a_nh = nheads; a_rot = n_rot; a_pos = pos0; a_theta = theta; a_nt = ntok
     a_neox = merge(1, 0, rope_type == rope_neox)
-    call launch(k_rope, ((n_rot / 2) * nheads * ntok + 127) / 128, 128, &
+    fn = k_rope
+    if (present(f16)) then
+      if (f16) fn = k_rope_h
+    end if
+    call launch(fn, ((n_rot / 2) * nheads * ntok + 127) / 128, 128, &
                 [c_loc(a_v), c_loc(a_hd), c_loc(a_nh), c_loc(a_rot), c_loc(a_pos), c_loc(a_theta), &
                  c_loc(a_neox), c_loc(a_nt), c_loc(a_ff)])
   end subroutine g_rope
+
+  subroutine g_rope_table(cs, n_rot, pos0, theta, ntok, ff)
+    integer(c_int64_t), intent(in) :: cs, ff
+    integer,  intent(in) :: n_rot, pos0, ntok
+    real(sp), intent(in) :: theta
+    integer(c_int64_t), target :: a_cs, a_ff
+    integer(c_int), target :: a_rot, a_pos, a_nt
+    real(c_float),  target :: a_theta
+    a_cs = cs; a_ff = ff; a_rot = n_rot; a_pos = pos0; a_nt = ntok; a_theta = theta
+    call launch(k_rope_table, ((n_rot / 2) * ntok + 127) / 128, 128, &
+                [c_loc(a_cs), c_loc(a_rot), c_loc(a_pos), c_loc(a_theta), c_loc(a_nt), c_loc(a_ff)])
+  end subroutine g_rope_table
+
+  subroutine g_rope_cs(v, hd, nheads, n_rot, rope_type, ntok, cs)
+    integer(c_int64_t), intent(in) :: v, cs
+    integer, intent(in) :: hd, nheads, n_rot, rope_type, ntok
+    integer(c_int64_t), target :: a_v, a_cs
+    integer(c_int), target :: a_hd, a_nh, a_rot, a_neox, a_nt
+    a_v = v; a_cs = cs; a_hd = hd; a_nh = nheads; a_rot = n_rot; a_nt = ntok
+    a_neox = merge(1, 0, rope_type == rope_neox)
+    call launch(k_rope_cs, ((n_rot / 2) * nheads * ntok + 127) / 128, 128, &
+                [c_loc(a_v), c_loc(a_hd), c_loc(a_nh), c_loc(a_rot), c_loc(a_neox), c_loc(a_nt), c_loc(a_cs)])
+  end subroutine g_rope_cs
+
+  !> dst(1:n) fp16 <- src(1:n) fp32
+  subroutine g_store_h(src, dst, n)
+    integer(c_int64_t), intent(in) :: src, dst
+    integer, intent(in) :: n
+    integer(c_int64_t), target :: a_s, a_d
+    integer(c_int), target :: a_n
+    a_s = src; a_d = dst; a_n = n
+    call launch(k_store_h, (n + 255) / 256, 256, [c_loc(a_s), c_loc(a_d), c_loc(a_n)])
+  end subroutine g_store_h
 
   !> Chunks of att_chunk positions per (head, token) in the attention scratch.
   pure integer function att_nchunk(max_seq)
@@ -780,12 +869,13 @@ contains
   !> Causal attention for ntok query tokens; token k sees n_pos0 + k - 1 + 1
   !> positions.  Split-K: fi_attn_part per (chunk, head, token), then
   !> fi_attn_combine merges the chunk softmax partials.
-  subroutine g_attention(q, kc, vc, att, o, hd, nh, nkv, n_pos0, max_seq, ntok)
+  subroutine g_attention(q, kc, vc, att, o, hd, nh, nkv, n_pos0, max_seq, ntok, f16)
     integer(c_int64_t), intent(in) :: q, kc, vc, att, o
     integer, intent(in) :: hd, nh, nkv, n_pos0, max_seq, ntok
+    logical, intent(in) :: f16             !< KV cache in fp16
     integer(c_int64_t), target :: a_q, a_k, a_v, a_a, a_o
-    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc, a_gb
-    integer :: gq
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_np, a_nc, a_gb, a_nt
+    integer :: gq, tq
     a_q = q; a_k = kc; a_v = vc; a_a = att; a_o = o
     a_hd = hd; a_nh = nh; a_nkv = nkv; a_np = n_pos0; a_nc = att_nchunk(max_seq)
     ! query heads per block: the largest divisor of the GQA ratio <= att_gmax
@@ -794,12 +884,59 @@ contains
     do while (mod(gq, a_gb) /= 0)
       a_gb = a_gb - 1
     end do
-    call launch3(k_attn_part, att_nchunk(n_pos0 + ntok - 1), nh / a_gb, ntok, 256, &
-                 [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
-                  c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb)])
+    if (ntok == 1) then                    ! decode: one query row per head
+      call launch3(merge(k_attn_part_h, k_attn_part, f16), att_nchunk(n_pos0), nh / a_gb, 1, 256, &
+                   [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                    c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb)])
+    else if (f16 .and. have_tc .and. use_tc .and. (hd == 64 .or. hd == 128)) then
+      ! prefill on tensor cores: 64 query rows (64/gb tokens x gb heads) per block
+      a_nt = ntok
+      tq = 64 / a_gb
+      call launch3(merge(k_fa_tc128, k_fa_tc64, hd == 128), att_nchunk(n_pos0 + ntok - 1), &
+                   nh / a_gb, (ntok + tq - 1) / tq, 128, &
+                   [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                    c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_nt)])
+    else                                   ! prefill: K/V tiles shared by tq tokens
+      a_nt = ntok
+      tq = min(32, 4096 / hd) / a_gb
+      call launch3(merge(k_attn_part_tile_h, k_attn_part_tile, f16), att_nchunk(n_pos0 + ntok - 1), &
+                   nh / a_gb, (ntok + tq - 1) / tq, 256, &
+                   [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                    c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_nt)])
+    end if
     call launch2(k_attn_combine, nh, ntok, hd, &
                  [c_loc(a_a), c_loc(a_o), c_loc(a_hd), c_loc(a_nh), c_loc(a_np), c_loc(a_nc)])
   end subroutine g_attention
+
+  !> Test helper: causal attention of ntok query tokens q(hd, nh, ntok) at
+  !> positions pos0 .. pos0+ntok-1 over a cache k/v(hd, nkv, pos0+ntok) on the
+  !> GPU, through the same kernels as the model (f16: fp16 cache).
+  subroutine gpu_attention_host(q, k, v, pos0, f16, o)
+    real(sp), intent(in), target :: q(:,:,:), k(:,:,:), v(:,:,:)
+    integer,  intent(in)  :: pos0
+    logical,  intent(in)  :: f16
+    real(sp), intent(out), target :: o(:,:,:)
+    type(gpu_model_t) :: g
+    integer :: hd, nh, nkv, ntok, npos
+    integer(c_int64_t) :: dq, dk, dv, da, do_, tmp
+
+    hd = size(q, 1); nh = size(q, 2); ntok = size(q, 3)
+    nkv = size(k, 2); npos = size(k, 3)
+    dq = upload_vec(g, reshape(q, [size(q)]))
+    do_ = dalloc(g, 4_i64 * size(o))
+    da = dalloc(g, 4_i64 * ntok * nh * att_nchunk(npos) * (hd + 2))
+    if (f16) then
+      dk = dalloc(g, 2_i64 * size(k)); dv = dalloc(g, 2_i64 * size(v))
+      tmp = upload_vec(g, reshape(k, [size(k)])); call g_store_h(tmp, dk, size(k))
+      tmp = upload_vec(g, reshape(v, [size(v)])); call g_store_h(tmp, dv, size(v))
+    else
+      dk = upload_vec(g, reshape(k, [size(k)])); dv = upload_vec(g, reshape(v, [size(v)]))
+    end if
+    call g_attention(dq, dk, dv, da, do_, hd, nh, nkv, pos0 + 1, npos, ntok, f16)
+    call check(cuCtxSynchronize(), 'cuCtxSynchronize')
+    call check(cuMemcpyDtoH(c_loc(o), do_, int(4_i64 * size(o), c_size_t)), 'cuMemcpyDtoH')
+    ! (test-only buffers are released with the context at exit)
+  end subroutine gpu_attention_host
 
   ! ===================================================== layer forward =====
 
@@ -815,9 +952,15 @@ contains
     hd = cfg%head_dim; nh = cfg%n_heads; nkv = cfg%n_kv_heads
     q_dim = hd * nh; kv_dim = hd * nkv
     associate (d => g%layers(l))
-      ! K/V for all n tokens are written straight into consecutive cache slots
-      kslot = d%kcache + 4_c_int64_t * kv_dim * pos0
-      vslot = d%vcache + 4_c_int64_t * kv_dim * pos0
+      ! fp32 cache: K/V for all n tokens are written straight into consecutive
+      ! cache slots; fp16 cache: into fp32 staging, converted after RoPE
+      if (g%kv_es == 2) then
+        kslot = g%kst
+        vslot = g%vst
+      else
+        kslot = d%kcache + 4_c_int64_t * kv_dim * pos0
+        vslot = d%vcache + 4_c_int64_t * kv_dim * pos0
+      end if
 
       call g_rmsnorm(g%xb, g%x, d%attn_norm, cfg%dim, cfg%norm_eps, n)
       call g_matmul(d%wq, g%xb, g%q, n)
@@ -832,9 +975,16 @@ contains
         call g_rmsnorm_heads(g%q,   d%q_norm, hd, nh * n,  cfg%norm_eps)
         call g_rmsnorm_heads(kslot, d%k_norm, hd, nkv * n, cfg%norm_eps)
       end if
-      call g_rope(g%q,   hd, nh,  cfg%n_rot, pos0, cfg%rope_theta, cfg%rope_type, n, g%rope_ff)
-      call g_rope(kslot, hd, nkv, cfg%n_rot, pos0, cfg%rope_theta, cfg%rope_type, n, g%rope_ff)
-      call g_attention(g%q, d%kcache, d%vcache, g%att, g%att_out, hd, nh, nkv, pos0 + 1, cfg%max_seq, n)
+      ! RoPE table: same for every layer of this pass, built at the first GPU layer
+      if (l == g%first_layer) call g_rope_table(g%rope_cs, cfg%n_rot, pos0, cfg%rope_theta, n, g%rope_ff)
+      call g_rope_cs(g%q,   hd, nh,  cfg%n_rot, cfg%rope_type, n, g%rope_cs)
+      call g_rope_cs(kslot, hd, nkv, cfg%n_rot, cfg%rope_type, n, g%rope_cs)
+      if (g%kv_es == 2) then
+        call g_store_h(kslot, d%kcache + 2_c_int64_t * kv_dim * pos0, kv_dim * n)
+        call g_store_h(vslot, d%vcache + 2_c_int64_t * kv_dim * pos0, kv_dim * n)
+      end if
+      call g_attention(g%q, d%kcache, d%vcache, g%att, g%att_out, hd, nh, nkv, pos0 + 1, cfg%max_seq, n, &
+                       g%kv_es == 2)
       call g_matmul(d%wo, g%att_out, g%xb2, n)
       call g_add(g%x, g%xb2, cfg%dim * n)
 
@@ -859,7 +1009,7 @@ contains
 
     if (.not. g%active .or. d <= 0) return
     kv_dim = cfg%head_dim * cfg%n_kv_heads
-    slot = 4_c_int64_t * kv_dim
+    slot = int(g%kv_es, c_int64_t) * kv_dim
     n_move = n_past - n_keep - d
     do l = g%first_layer, cfg%n_layers
       associate (dl => g%layers(l))
@@ -876,7 +1026,7 @@ contains
         ! all moved heads at the same "position" -d: nheads = nkv * n_move, one token
         if (n_move > 0) &
           call g_rope(dl%kcache + slot * n_keep, cfg%head_dim, cfg%n_kv_heads * n_move, cfg%n_rot, -d, &
-                      cfg%rope_theta, cfg%rope_type, 1, g%rope_ff)
+                      cfg%rope_theta, cfg%rope_type, 1, g%rope_ff, g%kv_es == 2)
       end associate
     end do
     call check(cuCtxSynchronize(), 'cuCtxSynchronize')

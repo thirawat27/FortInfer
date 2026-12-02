@@ -136,7 +136,7 @@ deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
 | # | Finding | Severity | Direction (*proposed*) |
 |---|---|---|---|
 | 1 | Tensor-core / dp4a mat-mul covers Q8_0, Q4_K, Q5_K, Q6_K only; Q4_0/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K and F16/BF16 use the generic per-element kernels. Decode mat-vec does not use tensor cores (memory-bound) | Low | Specialised kernels for the remaining types if models need them |
-| 2 | GPU attention keeps the full score row in a `max_seq` scratch buffer (no flash-attention / online softmax) | Low | Online-softmax tiles when contexts grow past ~16k |
+| 2 | Tensor-core attention covers prefill with head_dim 64/128 and the fp16 cache; other head sizes and `--kv-f32` use FP32 tiles (about 5× slower at 15k). Decode attention is bounded by reading the fp16 KV cache (45 tok/s at 15k) | Low | `mma` kernels for other head dims; KV quantization (q8) if long-context decode matters |
 | 3 | `rope_freqs` divisors and linear scaling are applied, but no Llama-3 / linear-scaled model was available to test end-to-end; YaRN / LongRoPE are not implemented | Medium | Verify with a Llama-3.2 GGUF; add YaRN if needed |
 | 4 | Chat templates are detected by marker strings, not by executing the Jinja template. The Windows console input path (`ReadConsoleW`) was only built; the piped-stdin path was tested | Low | Try `-i` by typing Thai in a console |
 | 9 | BERT (WPM) and Gemma-4 tokenizer models are rejected | Low | Only needed with matching architectures |
@@ -155,7 +155,79 @@ Resolved in the following pass: int8 tensor-core MMQ (`mma.sync` m16n8k16) with
 runtime PTX selection and `--no-tc` (prefill 1.8× over dp4a on Typhoon, 1.6× on
 Qwen3-0.6B); GPT-2 / StarCoder / Falcon pre-tokenizers and always-split
 user-defined tokens (13 vocabularies, 602/602); linear RoPE scaling; interactive
-multi-turn chat (`-i`) with context shift.
+multi-turn chat (`-i`) with context shift (also for plain generation);
+flash-decoding GPU attention and an fp16 GPU KV cache.
+
+## GPU attention (split-K flash-decoding) and fp16 KV cache
+Measured with Nsight Systems on Qwen3-0.6B, 7.5k-token prompt. The old kernel
+(one block per head walking every position, plus a `max_seq` score row) took
+91.6 % of GPU time. Prefill cost 10.9 ms per layer per 64-token chunk because
+every query token re-read all of K/V. Decode slowed from 156 to 39 tok/s at
+2.5k context.
+
+- `fi_attn_part` (decode): grid (chunks of 256 positions, heads / gb, 1). Each
+  block computes up to 8 GQA heads that share a KV head (each K/V row is read
+  once) and writes a partial (max, sum, unnormalised acc).
+- `fi_attn_part_tile` (prefill, ntok > 1): 32 query rows (tokens × GQA heads) per
+  block. Tiles of K/V are loaded into shared memory (K padded to hd + 1 against
+  bank conflicts), with an online softmax across the tiles. It writes the same
+  partial format.
+- `fi_attn_combine`: rescales and merges each row's chunk partials. The scratch
+  buffer is `(hd + 2) × ceil(max_seq / 256)` floats per head and token, no
+  longer `max_seq`.
+- fp16 KV (default): new K/V rows are computed in fp32 staging (bias, q/k norm,
+  RoPE), then `fi_store_h` writes them to the cache. The attention kernels are
+  templates over the element type. Context shift uses `fi_rope_h` in place and
+  copies 2-byte rows. `--kv-f32` keeps the old fp32 cache.
+
+Results (output unchanged: with `--kv-f32 --no-mmq` the GPU output equals the CPU
+for Qwen3 and Typhoon on a 2.5k prompt; with fp16 KV Qwen3 also matched here):
+
+| Qwen3-0.6B, `-ngl -1` | Prompt tok/s | Decode tok/s | VRAM |
+|---|---|---|---|
+| 2.5k, old kernel, fp32 KV | 596 | 39 | 1.48 GiB |
+| 2.5k, flash-decoding + tiles, fp16 KV | 1186 | 107 | 1.04 GiB |
+| 7.5k, old kernel | 191 | 57 | 2.36 GiB |
+| 7.5k, new | 498 | 68 | 1.49 GiB |
+| 15k (`-c 16384`), old | 193 (VRAM paging) | 23 | 4.16 GiB |
+| 15k, new | 251 | 41 | 2.38 GiB |
+
+Typhoon 2.5 4B at 2.5k context: 303 / 33 tok/s. Decode at long context is
+bounded by reading the KV cache. Prefill is bounded by FP32 dot products from
+shared memory (finding 2).
+
+### Tensor-core flash attention (prefill) and the RoPE table
+- `fi_fa_tc64` / `fi_fa_tc128` (`fa_tc<HD>`): 4 warps × 16 query rows (64/gb
+  tokens × gb GQA heads) per block, per 256-position chunk. K/V tiles of 64
+  positions are loaded into shared memory (rows padded to HD + 8 halves, so
+  fragment loads are conflict-free).
+  - S = Q Kᵀ uses `mma.sync.m16n8k16.f32.f16.f16.f32` (Q is pre-scaled to fp16
+    registers).
+  - Causal mask and online softmax: the row max is reduced over the 4 lanes of
+    a quad.
+  - O += P V reuses the C fragments of S directly as A fragments
+    (FlashAttention-2).
+  - It writes the same (m, l, acc) partials, so `fi_attn_combine` is shared
+    with the other paths.
+  - Used for prefill with an fp16 cache, `have_tc`, and head_dim 64/128.
+    `--no-tc` turns it off.
+- `fi_rope_table` builds cos/sin (in double, like the CPU) once per forward
+  pass at the first GPU layer. Every layer's `fi_rope_cs` reads it. Before
+  this, `fi_rope` (FP64 `pow`/`cos`/`sin` per layer) was 13 % of GPU time.
+- Unit test `test_gpu_attention`: decode, tiled FP32, fp16 and tensor-core
+  paths against CPU `attention_gqa` (head_dim 64/128, GQA 4, 1/37/64 tokens
+  after 300 cached positions, so chunks cross the 256 boundary).
+
+| Qwen3-0.6B prefill | FP32 tiles | + tensor-core FA | + RoPE table |
+|---|---|---|---|
+| 2.5k | 1186 tok/s | 2705 | 3303 |
+| 7.5k | 498 | 2015 | 2252 |
+| 15k | 251 | 1371 | 1472 |
+
+Output: with `--kv-f32 --no-mmq` the GPU still equals the CPU. The default
+(fp16 + tensor cores) gave the same text as `--kv-f32` for Qwen3 and Typhoon
+on the 2.5k prompt. Nsight at 7.5k after the change: int8 mat-mul 33 %, FA 31 %,
+decode attention 11 %.
 
 ## Multi-turn chat (`-i`)
 `engine_t%n_past` records how many KV-cache positions the last `engine_generate`
