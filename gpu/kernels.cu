@@ -870,7 +870,8 @@ __device__ __forceinline__ void mma_s8_16816(int& c0, int& c1, int& c2, int& c3,
 }
 
 
-// KIND: 4 = Q4_K, 5 = Q5_K, 6 = Q6_K, 8 = Q8_0, 40 = Q4_0, 41 = Q4_1, 50 = Q5_0, 51 = Q5_1
+// KIND: 2 = Q2_K, 3 = Q3_K, 4 = Q4_K, 5 = Q5_K, 6 = Q6_K, 8 = Q8_0, 40 = Q4_0, 41 = Q4_1,
+// 50 = Q5_0, 51 = Q5_1
 template <int KIND>
 __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int n_in, int n_out,
                                            const i8* Xq, const float2* Xd, float* Y, int ntok) {
@@ -880,6 +881,8 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
     __shared__ float                wm[TC_ROWS][8];     // min per 32 inputs (K-quants with mins)
     __shared__ __align__(16) int    xs[TC_TOK][TC_LD];
     __shared__ float2               xd[TC_TOK][8];      // (dx, sum x) per 32 inputs
+    __shared__ float                wm16[KIND == 2 ? TC_ROWS : 1][16];   // Q2_K: min per 16 inputs
+    __shared__ int                  xs16[KIND == 2 ? TC_TOK : 1][16];    // Q2_K: sum of int8 x per 16
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3;
     const int row0 = blockIdx.x * TC_ROWS, t0 = blockIdx.y * TC_TOK;
@@ -903,8 +906,57 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
             int t = idx >> 3, j = idx & 7;
             xd[t][j] = t < nt ? Xd[(long long)(t0 + t) * nblk + b * 8 + j] : make_float2(0.0f, 0.0f);
         }
+        if (KIND == 2) {                                 // per-16 sums of the int8 activations
+            __syncthreads();
+            for (int idx = tid; idx < TC_TOK * 16; idx += blockDim.x) {
+                int t = idx >> 4, k = idx & 15, s = 0;
+#pragma unroll
+                for (int u = 0; u < 4; ++u) s = __dp4a(xs[t][4 * k + u], 0x01010101, s);
+                xs16[t][k] = s;
+            }
+        }
         // ---- decode W: thread (dr, dh) writes 128 inputs of row dr
-        if (KIND == 8) {
+        if (KIND == 2 || KIND == 3) {
+            // half n = dh: inputs n*128 + 32j + 16p + 4u.. come from bit plane j of
+            // qs bytes n*32 + 16p + 4u..; sub-block (16 inputs) is = 8n + 2j + p
+            const int n = dh;
+            const u8* blk = wrow + (long long)b * (KIND == 3 ? 110 : 84);
+            const u8* qs = blk + (KIND == 3 ? 32 : 16) + n * 32;
+            const unsigned M2 = 0x03030303u;
+#pragma unroll
+            for (int p = 0; p < 2; ++p)
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    unsigned Q = ld32_u16(qs + 16 * p + 4 * u);
+                    unsigned H = KIND == 3 ? ld32_u16(blk + 16 * p + 4 * u) : 0u;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned v = (Q >> (2 * j)) & M2;
+                        if (KIND == 3) v = __vsub4(v | (((H >> (4 * n + j)) & 0x01010101u) << 2), 0x04040404u);
+                        ws[dr][32 * n + 8 * j + 4 * p + u] = (int)v;
+                    }
+                }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    int is = 8 * n + 2 * j + p;
+                    if (KIND == 2) {
+                        int sc = blk[is];
+                        wd[dr][is] = h2f(rd16(blk + 80)) * (float)(sc & 15);
+                        wm16[dr][is] = h2f(rd16(blk + 82)) * (float)(sc >> 4);
+                    } else {
+                        const u8* s = blk + 96;
+                        int sc = (is < 8 ? (s[is] & 15) : (s[is - 8] >> 4)) |
+                                 (((s[8 + (is & 3)] >> (2 * (is >> 2))) & 3) << 4);
+                        wd[dr][is] = h2f(rd16(blk + 108)) * (float)(sc - 32);
+                    }
+                }
+            if (dh == 0) {
+#pragma unroll
+                for (int q = 0; q < 8; ++q) wm[dr][q] = 0.0f;
+            }
+        } else if (KIND == 8) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 int blk = 4 * dh + q;
@@ -1013,6 +1065,17 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
                 acc[j][2] += sb * dxa * (float)c2;
                 acc[j][3] += sb * dxb * (float)c3;
             }
+            if (KIND == 2) {                             // - dmin * m * sum(x) per 16 inputs
+                float ma = wm16[ra][kb], mb = wm16[rb][kb];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int tA = 8 * j + 2 * tq;
+                    float sxa = xd[tA][kb >> 1].x * (float)xs16[tA][kb];
+                    float sxb = xd[tA + 1][kb >> 1].x * (float)xs16[tA + 1][kb];
+                    acc[j][0] -= ma * sxa; acc[j][1] -= ma * sxb;
+                    acc[j][2] -= mb * sxa; acc[j][3] -= mb * sxb;
+                }
+            }
             if (KIND == 4 || KIND == 5 || KIND == 41 || KIND == 51) {
                 if (kb & 1) {
                     float ma = wm[ra][kb >> 1], mb = wm[rb][kb >> 1];
@@ -1050,6 +1113,8 @@ NAME(const u8* W, long long row_bytes, int n_in, int n_out,                     
      const i8* Xq, const float2* Xd, float* Y, int ntok) {                                 \
     tc_generic<KIND>(W, row_bytes, n_in, n_out, Xq, Xd, Y, ntok);                          \
 }
+TC_KERNEL(fi_tc_q2k, 2)
+TC_KERNEL(fi_tc_q3k, 3)
 TC_KERNEL(fi_tc_q4k, 4)
 TC_KERNEL(fi_tc_q5k, 5)
 TC_KERNEL(fi_tc_q6k, 6)
