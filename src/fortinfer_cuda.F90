@@ -269,6 +269,9 @@ module fortinfer_cuda
   !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
   type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
   type(c_ptr) :: k_matvec_f16 = c_null_ptr, k_matvec_q2k = c_null_ptr, k_matvec_q3k = c_null_ptr
+  !> Decode mat-vec on int8 activations (dp4a) for Q4_K / Q5_K / Q6_K; mvq_rows = MVQ_R in gpu/kernels.cu.
+  type(c_ptr) :: k_mvq_q4k = c_null_ptr, k_mvq_q5k = c_null_ptr, k_mvq_q6k = c_null_ptr
+  integer, parameter :: mvq_rows = 1
   !> GPU KV cache in fp16 (default, like llama.cpp: half the VRAM and half the
   !> bytes read per decoded token); fp32 keeps it bit-compatible with the CPU path.
   logical :: kv_f16 = .true.
@@ -415,6 +418,9 @@ contains
     if (.not. get_fn('fi_matvec_f16', k_matvec_f16, msg)) return
     if (.not. get_fn('fi_matvec_q2k', k_matvec_q2k, msg)) return
     if (.not. get_fn('fi_matvec_q3k', k_matvec_q3k, msg)) return
+    if (.not. get_fn('fi_mvq_q4k', k_mvq_q4k, msg)) return
+    if (.not. get_fn('fi_mvq_q5k', k_mvq_q5k, msg)) return
+    if (.not. get_fn('fi_mvq_q6k', k_mvq_q6k, msg)) return
     if (.not. get_fn('fi_add_bias', k_add_bias, msg)) return
     if (.not. get_fn('fi_rmsnorm', k_rmsnorm, msg)) return
     if (.not. get_fn('fi_rmsnorm_heads', k_rmsnorm_heads, msg)) return
@@ -975,6 +981,25 @@ contains
       call launch2(k_matmul, (m%n_out + 7) / 8, (n + 15) / 16, 256, &
                    [c_loc(a_w), c_loc(a_rb), c_loc(a_t), c_loc(a_in), c_loc(a_out), c_loc(a_x), c_loc(a_y), &
                     c_loc(a_n)])
+      return
+    end if
+    ! one token, Q4_K / Q5_K / Q6_K: int8 activations + dp4a, as llama.cpp's mmvq (the FP32
+    ! kernels below with --no-mmq); Q4_K / Q5_K read 16-byte vectors: rows 16-byte aligned
+    if (use_mmq .and. mod(m%n_in, 256) == 0 .and. (m%gtype == ggml_q6_k .or. &
+        (any(m%gtype == [ggml_q4_k, ggml_q5_k]) .and. mod(m%ptr, 16_c_int64_t) == 0))) then
+      select case (m%gtype)
+      case (ggml_q4_k); fn = k_mvq_q4k
+      case (ggml_q5_k); fn = k_mvq_q5k
+      case default;     fn = k_mvq_q6k
+      end select
+      a_q = mmq_xq; a_d = mmq_xd
+      if (.not. (q_keep .and. x == q_src .and. n == q_n .and. m%n_in == q_in)) then
+        call launch(k_quantize_q8, (m%n_in / 32 + 7) / 8, 256, &
+                    [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
+        q_src = merge(x, 0_c_int64_t, q_keep); q_n = n; q_in = m%n_in
+      end if
+      call launch(fn, (m%n_out + 8 * mvq_rows - 1) / (8 * mvq_rows), 256, &
+                  [c_loc(a_w), c_loc(a_rb), c_loc(a_in), c_loc(a_out), c_loc(a_q), c_loc(a_d), c_loc(a_y)])
       return
     end if
     select case (m%gtype)

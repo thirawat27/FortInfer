@@ -441,6 +441,147 @@ extern "C" __global__ void fi_matvec_q6k(const u8* W, long long row_bytes, int n
     if (lane == 0) y[row] = acc;
 }
 
+// ---------------------------------------------------------------------------
+// Decode mat-vec on int8 activations (fi_quantize_q8 output, one token):
+// x is read as 1 byte per weight instead of 4, and the dot products are __dp4a.
+// A warp covers 4 super-blocks per step, 8 lanes each, so it has 4x more weight
+// bytes in flight than the FP32 kernels above (one super-block per step).
+// R rows per warp share each lane's activation loads.
+//   Launch: block 256 (8 warps), grid ceil(n_out / (8 R)).  n_in % 256 == 0.
+
+// Q4_K (144 B: d, dmin, scales[12], qs[128]) and Q5_K (176 B: d, dmin,
+// scales[12], qh[32], qs[128]); both have 16-byte aligned rows.  Lane
+// (g = lane/8, chunk c = (lane%8)/2, half h = lane%2) loads qs bytes
+// 32c+16h .. +15 with one 16-byte load: the low nibbles are inputs
+// 64c+16h .. +15 (sub-block 2c), the high nibbles inputs 64c+32+16h .. +15
+// (sub-block 2c+1); Q5_K adds bits 2c / 2c+1 of qh bytes 16h .. +15 as bit 4.
+// The min term uses the int sum of the int8 x it multiplies.
+template <int R, bool FIVE>
+__device__ __forceinline__ void mvq_q45k(const u8* W, long long row_bytes, int n_in, int n_out,
+                                         const i8* Xq, const float2* Xd, float* y) {
+    const int BB = FIVE ? 176 : 144, QS = FIVE ? 48 : 16;
+    int lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
+    if (row0 >= n_out) return;
+    int g = lane >> 3, c = (lane >> 1) & 3, h = lane & 1, nsb = n_in >> 8;
+    const unsigned M4 = 0x0F0F0F0Fu, M1 = 0x01010101u;
+    const int ONES = 0x01010101;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+#pragma unroll 2
+    for (int b = g; b < nsb; b += 4) {
+        const i8* xp = Xq + (long long)b * 256 + 64 * c + 16 * h;
+        int4 xl = *reinterpret_cast<const int4*>(xp);
+        int4 xh = *reinterpret_cast<const int4*>(xp + 32);
+        float fl = Xd[b * 8 + 2 * c].x, fh = Xd[b * 8 + 2 * c + 1].x;
+        int sxl = __dp4a(ONES, xl.x, __dp4a(ONES, xl.y, __dp4a(ONES, xl.z, __dp4a(ONES, xl.w, 0))));
+        int sxh = __dp4a(ONES, xh.x, __dp4a(ONES, xh.y, __dp4a(ONES, xh.z, __dp4a(ONES, xh.w, 0))));
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const u8* blk = W + (long long)min(row0 + r, n_out - 1) * row_bytes + (long long)b * BB;
+            uint4 q = *reinterpret_cast<const uint4*>(blk + QS + 32 * c + 16 * h);
+            unsigned dd = *reinterpret_cast<const unsigned*>(blk);
+            int sc0, m0, sc1, m1;
+            scale_min_k4(2 * c,     blk + 4, sc0, m0);
+            scale_min_k4(2 * c + 1, blk + 4, sc1, m1);
+            unsigned l0 = q.x & M4, l1 = q.y & M4, l2 = q.z & M4, l3 = q.w & M4;
+            unsigned h0 = (q.x >> 4) & M4, h1 = (q.y >> 4) & M4, h2 = (q.z >> 4) & M4, h3 = (q.w >> 4) & M4;
+            if (FIVE) {
+                uint4 qh = *reinterpret_cast<const uint4*>(blk + 16 + 16 * h);
+                l0 |= ((qh.x >> (2 * c)) & M1) << 4;  h0 |= ((qh.x >> (2 * c + 1)) & M1) << 4;
+                l1 |= ((qh.y >> (2 * c)) & M1) << 4;  h1 |= ((qh.y >> (2 * c + 1)) & M1) << 4;
+                l2 |= ((qh.z >> (2 * c)) & M1) << 4;  h2 |= ((qh.z >> (2 * c + 1)) & M1) << 4;
+                l3 |= ((qh.w >> (2 * c)) & M1) << 4;  h3 |= ((qh.w >> (2 * c + 1)) & M1) << 4;
+            }
+            int sl = 0, sh = 0;
+            sl = __dp4a((int)l0, xl.x, sl); sh = __dp4a((int)h0, xh.x, sh);
+            sl = __dp4a((int)l1, xl.y, sl); sh = __dp4a((int)h1, xh.y, sh);
+            sl = __dp4a((int)l2, xl.z, sl); sh = __dp4a((int)h2, xh.z, sh);
+            sl = __dp4a((int)l3, xl.w, sl); sh = __dp4a((int)h3, xh.w, sh);
+            float d = h2f(dd & 0xFFFFu), dmin = h2f(dd >> 16);
+            acc[r] += fl * (d * (float)(sc0 * sl) - dmin * (float)(m0 * sxl))
+                    + fh * (d * (float)(sc1 * sh) - dmin * (float)(m1 * sxh));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0 && row0 + r < n_out) y[row0 + r] = v;
+    }
+}
+
+// Q6_K (210 B: ql[128], qh[64], scales[16], d; 2-byte aligned blocks).  Lane
+// (g = lane/8, half n = (lane%8)/4, l0 = 8 (lane%4)) owns positions l0 .. l0+7
+// of the four quarters of half n: 32 weights, one scale per quarter.
+template <int R>
+__device__ __forceinline__ void mvq_q6k(const u8* W, long long row_bytes, int n_in, int n_out,
+                                        const i8* Xq, const float2* Xd, float* y) {
+    int lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
+    if (row0 >= n_out) return;
+    int g = lane >> 3, n = (lane >> 2) & 1, l0 = (lane & 3) * 8, nsb = n_in >> 8;
+    const unsigned M4 = 0x0F0F0F0Fu, M2 = 0x03030303u, B32 = 0x20202020u;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+#pragma unroll 2
+    for (int b = g; b < nsb; b += 4) {
+        const i8* xp = Xq + (long long)b * 256 + n * 128 + l0;
+        int2 x[4];
+        float dx[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            x[qq]  = *reinterpret_cast<const int2*>(xp + 32 * qq);
+            dx[qq] = Xd[b * 8 + n * 4 + qq].x;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const u8* blk = W + (long long)min(row0 + r, n_out - 1) * row_bytes + (long long)b * 210;
+            const u8* ql = blk + n * 64 + l0;
+            const u8* qh = blk + 128 + n * 32 + l0;
+            const i8* sc = reinterpret_cast<const i8*>(blk + 192 + n * 8 + (l0 >> 4));
+            unsigned A0 = ld32_u16(ql), A1 = ld32_u16(ql + 4);
+            unsigned C0 = ld32_u16(ql + 32), C1 = ld32_u16(ql + 36);
+            unsigned H0 = ld32_u16(qh), H1 = ld32_u16(qh + 4);
+            int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            s0 = __dp4a((int)__vsub4((A0 & M4) | ((H0 & M2) << 4), B32), x[0].x, s0);
+            s0 = __dp4a((int)__vsub4((A1 & M4) | ((H1 & M2) << 4), B32), x[0].y, s0);
+            s1 = __dp4a((int)__vsub4((C0 & M4) | (((H0 >> 2) & M2) << 4), B32), x[1].x, s1);
+            s1 = __dp4a((int)__vsub4((C1 & M4) | (((H1 >> 2) & M2) << 4), B32), x[1].y, s1);
+            s2 = __dp4a((int)__vsub4(((A0 >> 4) & M4) | (((H0 >> 4) & M2) << 4), B32), x[2].x, s2);
+            s2 = __dp4a((int)__vsub4(((A1 >> 4) & M4) | (((H1 >> 4) & M2) << 4), B32), x[2].y, s2);
+            s3 = __dp4a((int)__vsub4(((C0 >> 4) & M4) | (((H0 >> 6) & M2) << 4), B32), x[3].x, s3);
+            s3 = __dp4a((int)__vsub4(((C1 >> 4) & M4) | (((H1 >> 6) & M2) << 4), B32), x[3].y, s3);
+            float d = h2f(rd16(blk + 208));
+            acc[r] += d * (dx[0] * (float)(sc[0] * s0) + dx[1] * (float)(sc[2] * s1) +
+                           dx[2] * (float)(sc[4] * s2) + dx[3] * (float)(sc[6] * s3));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = warp_sum(acc[r]);
+        if (lane == 0 && row0 + r < n_out) y[row0 + r] = v;
+    }
+}
+
+// Q8_0 stays on the FP32 kernel: an int8 x path was ~5 % faster on
+// Qwen3-0.6B but moved its greedy output away from llama.cpp's (which the FP32
+// path matches), while Q4_K / Q6_K on int8 x match llama.cpp token for token.
+
+#define MVQ_R 1   // rows per warp; 2 measured no faster on Typhoon 4B Q4_K_M
+extern "C" __global__ void __launch_bounds__(256)
+fi_mvq_q4k(const u8* W, long long row_bytes, int n_in, int n_out, const i8* Xq, const float2* Xd, float* y) {
+    mvq_q45k<MVQ_R, false>(W, row_bytes, n_in, n_out, Xq, Xd, y);
+}
+extern "C" __global__ void __launch_bounds__(256)
+fi_mvq_q5k(const u8* W, long long row_bytes, int n_in, int n_out, const i8* Xq, const float2* Xd, float* y) {
+    mvq_q45k<MVQ_R, true>(W, row_bytes, n_in, n_out, Xq, Xd, y);
+}extern "C" __global__ void __launch_bounds__(256)
+fi_mvq_q6k(const u8* W, long long row_bytes, int n_in, int n_out, const i8* Xq, const float2* Xd, float* y) {
+    mvq_q6k<MVQ_R>(W, row_bytes, n_in, n_out, Xq, Xd, y);
+}
+
 // Y(:, k) = W X(:, k) for a tile of up to 16 tokens per blockIdx.y; each
 // dequantized weight is reused for all tokens of the tile.
 //   X(n_in, ntok), Y(n_out, ntok).  Launch: grid (ceil(n_out/8), ceil(ntok/16)), block 256.

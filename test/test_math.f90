@@ -146,7 +146,7 @@ contains
     integer :: k, t, gt, n_in, si, mode
     real(sp) :: err, tol
     character(len=8) :: tag
-    character(len=12), parameter :: modes(4) = ['mat-vec     ', 'mat-mul dp4a', 'mat-mul fp32', 'mat-mul tc  ']
+    character(len=12), parameter :: modes(5) = ['mat-vec     ', 'mat-mul dp4a', 'mat-mul fp32', 'mat-mul tc  ', 'mat-vec int8']
 
     call gpu_init(ok, msg)
     if (.not. ok) then
@@ -164,18 +164,19 @@ contains
         do t = 1, n_tok
           call matvec(m, x(:, t), ref(:, t))
         end do
-        do mode = 1, merge(4, 3, gpu_has_tc())   ! mat-vec, dp4a, FP32, tensor cores
-          call gpu_set_mmq(mode == 2 .or. mode == 4)
+        do mode = 1, 5   ! mat-vec, dp4a, FP32, tensor cores, int8 mat-vec (Q4_K / Q5_K / Q6_K dp4a)
+          if (mode == 4 .and. .not. gpu_has_tc()) cycle
+          call gpu_set_mmq(mode == 2 .or. mode >= 4)
           call gpu_set_tc(mode == 4)
           y = 0
-          if (mode == 1) then
+          if (mode == 1 .or. mode == 5) then
             call gpu_matmul_host(m, x(:, 1:1), y(:, 1:1))
             err = maxval(abs(y(:, 1) - ref(:, 1)))
           else
             call gpu_matmul_host(m, x, y)
             err = maxval(abs(y - ref))
           end if
-          tol = merge(2e-2_sp, 1e-3_sp, mode == 2 .or. mode == 4) * max(1.0_sp, maxval(abs(ref)))
+          tol = merge(2e-2_sp, 1e-3_sp, mode == 2 .or. mode >= 4) * max(1.0_sp, maxval(abs(ref)))
           write (tag, '(i0)') n_in
           call check('gpu ' // ggml_type_name(gt) // ' n_in=' // trim(tag) // ' ' // &
                      trim(modes(mode)), err <= tol)
