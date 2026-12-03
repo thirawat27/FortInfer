@@ -5,8 +5,8 @@ program test_math
   use fortinfer_sampler, only: sort_desc
   use fortinfer_cuda, only: gpu_init, gpu_matmul_host, gpu_set_mmq, gpu_set_tc, gpu_has_tc, &
                             gpu_model_t, gpu_alloc, gpu_upload_vec, gpu_download_vec, gpu_kv_shift, &
-                            gpu_attention_host
-  use fortinfer_transformer, only: kv_shift
+                            gpu_attention_host, gpu_offload, gpu_free, gpu_set_kv_f16
+  use fortinfer_transformer, only: kv_shift, moe_ffn_team, moe_ffn_batch, forward, forward_batch
   implicit none
 
   integer :: failures = 0
@@ -27,6 +27,9 @@ program test_math
   call test_rope()
   call test_attention()
   call test_sort()
+  call test_topk_route()
+  call test_moe_ffn()
+  call test_moe_gpu()
   call test_gpu_kernels()
   call test_kv_shift()
   call test_gpu_attention()
@@ -537,5 +540,200 @@ contains
     call sort_desc(p, idx)
     call check('sort_desc order', all(idx == [2, 4, 5, 1, 3, 6]))
   end subroutine test_sort
+
+  !> Top-k selection and the MoE router weights (llama.cpp build_moe_ffn).
+  subroutine test_topk_route()
+    real(sp) :: x(6), lg(6), p(6), w(3), ref(3)
+    integer  :: idx(6), sel(3)
+    x = [0.1_sp, 0.5_sp, 0.3_sp, 0.5_sp, -1.0_sp, 0.9_sp]
+    call topk_desc(x, 3, idx)
+    call check('topk k=3, ties to lower index', all(idx(1:3) == [6, 2, 4]))
+    call topk_desc(x, 6, idx)
+    call check('topk k=n is a stable descending sort', all(idx == [6, 2, 4, 3, 1, 5]))
+    call topk_desc(x, 1, idx)
+    call check('topk k=1 is argmax', idx(1) == 6)
+
+    lg = x
+    p = exp(x - maxval(x)); p = p / sum(p)
+    call moe_route(lg, 3, .false., sel, w)
+    call check('route: probabilities over all experts', maxval(abs(lg - p)) < 1e-6_sp)
+    call check('route: selected experts', all(sel == [6, 2, 4]))
+    call check('route: unnormalised weights = probs (qwen2moe/olmoe)', maxval(abs(w - p([6, 2, 4]))) < 1e-6_sp)
+    lg = x
+    call moe_route(lg, 3, .true., sel, w)
+    ref = exp(x([6, 2, 4]) - x(6)); ref = ref / sum(ref)
+    call check('route: norm_w = softmax over the top-k (qwen3moe/mixtral)', &
+               maxval(abs(w - ref)) < 1e-6_sp .and. abs(sum(w) - 1.0_sp) < 1e-6_sp)
+  end subroutine test_topk_route
+
+  !> MoE FFN on random stacked experts (Q4_K, with a qwen2moe shared expert):
+  !> the decode path (moe_ffn_team) and the expert-grouped prefill path
+  !> (moe_ffn_batch) must match a naive per-expert reference built from
+  !> separate slices of the 3-D tensors.
+  subroutine test_moe_ffn()
+    integer, parameter :: d = 256, ff = 512, fs = 256, ne = 6, k = 2, n = 9
+    type(model_config_t)  :: cfg
+    type(layer_weights_t) :: lw
+    type(run_state_t)     :: s
+    type(batch_state_t)   :: b
+    type(qmatrix_t)       :: sl
+    real(sp), allocatable :: r(:), x(:,:), ref(:,:), h(:), h2(:), y(:), lg(:), yd(:,:)
+    integer  :: t, i, e, sel(k)
+    real(sp) :: w(k), g, tol
+    logical  :: shared
+
+    allocate(r(1048576), x(d, n), ref(d, n), h(max(ff, fs)), h2(max(ff, fs)), y(d), lg(ne), yd(d, n))
+    do i = 1, 2
+      shared = i == 2
+      cfg = model_config_t()
+      cfg%dim = d; cfg%hidden_dim = ff; cfg%n_heads = 1; cfg%head_dim = d; cfg%n_kv_heads = 1
+      cfg%max_seq = 4; cfg%vocab_size = 4; cfg%n_layers = 1
+      cfg%n_expert = ne; cfg%n_expert_used = k; cfg%ff_exp = ff
+      cfg%moe_norm_w = .not. shared
+      cfg%ff_shexp = merge(fs, 0, shared)
+      lw = layer_weights_t()
+      call random_matrix(ggml_f32,  d,  ne,      r, lw%w_gate_inp)
+      call random_matrix(ggml_q4_k, d,  ff * ne, r, lw%w_gate_exps)
+      call random_matrix(ggml_q4_k, d,  ff * ne, r, lw%w_up_exps)
+      call random_matrix(ggml_q6_k, ff, d * ne,  r, lw%w_down_exps)
+      if (shared) then
+        call random_matrix(ggml_q8_0, d,  fs, r, lw%w_gate_sh)
+        call random_matrix(ggml_q8_0, d,  fs, r, lw%w_up_sh)
+        call random_matrix(ggml_q8_0, fs, d,  r, lw%w_down_sh)
+        allocate(lw%gate_inp_sh(d))
+        call random_number(lw%gate_inp_sh); lw%gate_inp_sh = lw%gate_inp_sh - 0.5_sp
+      end if
+      call random_number(x); x = x - 0.5_sp
+
+      ! naive reference: expert e = its own (ff, d) qmatrix sliced from the stack
+      do t = 1, n
+        call matvec(lw%w_gate_inp, x(:, t), lg)
+        call moe_route(lg, k, cfg%moe_norm_w, sel, w)
+        ref(:, t) = 0
+        do e = 1, k
+          call slice(lw%w_gate_exps, sel(e), ff, sl); call matvec(sl, x(:, t), h(1:ff))
+          call slice(lw%w_up_exps,   sel(e), ff, sl); call matvec(sl, x(:, t), h2(1:ff))
+          call swiglu(h(1:ff), h2(1:ff))
+          call slice(lw%w_down_exps, sel(e), d, sl);  call matvec(sl, h(1:ff), y)
+          ref(:, t) = ref(:, t) + w(e) * y
+        end do
+        if (shared) then
+          call matvec(lw%w_gate_sh, x(:, t), h(1:fs)); call matvec(lw%w_up_sh, x(:, t), h2(1:fs))
+          call swiglu(h(1:fs), h2(1:fs))
+          call matvec(lw%w_down_sh, h(1:fs), y)
+          g = 1.0_sp / (1.0_sp + exp(-dot_product(lw%gate_inp_sh, x(:, t))))
+          ref(:, t) = ref(:, t) + g * y
+        end if
+      end do
+      tol = 1e-4_sp * max(1.0_sp, maxval(abs(ref)))
+
+      call alloc_run_state(cfg, s)
+      do t = 1, n
+        s%xb = x(:, t)
+        call moe_ffn_team(cfg, lw, s, 0, 1)
+        yd(:, t) = s%xb2
+      end do
+      call check(merge('moe decode (shared expert)  ', 'moe decode                  ', shared), &
+                 maxval(abs(yd - ref)) <= tol)
+      call alloc_batch_state(cfg, b, n)
+      b%xb(:, 1:n) = x
+      call moe_ffn_batch(cfg, lw, b, n)
+      call check(merge('moe prefill (shared expert)', 'moe prefill grouped/expert ', shared), &
+                 maxval(abs(b%xb2(:, 1:n) - ref)) <= tol)
+    end do
+  end subroutine test_moe_ffn
+
+  !> A 2-layer synthetic MoE model (OLMoE-style full q/k norm, qwen2moe shared
+  !> expert, Q4_K / Q6_K / Q8_0 experts): prefill 7 tokens + decode 1 on the
+  !> GPU must match the CPU logits, fully offloaded (FP32 and int8 kernels on
+  !> the expert slices) and with one layer on each side.
+  subroutine test_moe_gpu()
+    integer, parameter :: d = 256, ff = 512, fs = 256, ne = 6, voc = 64
+    type(model_config_t)  :: cfg
+    type(model_weights_t) :: w, wg
+    type(run_state_t)     :: s
+    type(batch_state_t)   :: b
+    type(gpu_model_t)     :: g
+    real(sp), allocatable :: r(:), ref(:), got(:)
+    integer  :: l, c, n_done, ngl
+    logical  :: ok, mmq
+    character(len=:), allocatable :: msg
+    character(len=40) :: tag
+    integer, parameter :: toks(7) = [3, 17, 5, 60, 22, 9, 41]
+
+    call gpu_init(ok, msg)
+    if (.not. ok) then
+      print '(a)', '  SKIP  GPU MoE (' // msg // ')'
+      return
+    end if
+    allocate(r(1048576), ref(voc), got(voc))
+    cfg%arch = 'olmoe'; cfg%name = 'synthetic'
+    cfg%dim = d; cfg%hidden_dim = ff; cfg%n_layers = 2; cfg%n_heads = 2; cfg%n_kv_heads = 2
+    cfg%head_dim = 128; cfg%n_rot = 128; cfg%vocab_size = voc; cfg%ctx_train = 32; cfg%max_seq = 32
+    cfg%rope_type = rope_neox; cfg%rope_theta = 10000.0_sp; cfg%norm_eps = 1e-5_sp
+    cfg%has_qk_norm = .true.; cfg%qk_norm_full = .true.; cfg%tied_embeddings = .true.
+    cfg%n_expert = ne; cfg%n_expert_used = 2; cfg%ff_exp = ff; cfg%ff_shexp = fs; cfg%moe_norm_w = .true.
+
+    call random_matrix(ggml_f32, d, voc, r, w%token_embd)
+    allocate(w%output_norm(d)); w%output_norm = 1
+    allocate(w%layers(2))
+    do l = 1, 2
+      associate (lw => w%layers(l))
+        allocate(lw%attn_norm(d), lw%ffn_norm(d), lw%q_norm(d), lw%k_norm(d), lw%gate_inp_sh(d))
+        lw%attn_norm = 1; lw%ffn_norm = 1; lw%q_norm = 1; lw%k_norm = 1
+        call random_number(lw%gate_inp_sh); lw%gate_inp_sh = lw%gate_inp_sh - 0.5_sp
+        call random_matrix(ggml_q8_0, d, d, r, lw%wq)
+        call random_matrix(ggml_q8_0, d, d, r, lw%wk)
+        call random_matrix(ggml_q8_0, d, d, r, lw%wv)
+        call random_matrix(ggml_q8_0, d, d, r, lw%wo)
+        call random_matrix(ggml_f32,  d, ne, r, lw%w_gate_inp)
+        call random_matrix(ggml_q4_k, d, ff * ne, r, lw%w_gate_exps)
+        call random_matrix(ggml_q4_k, d, ff * ne, r, lw%w_up_exps)
+        call random_matrix(ggml_q6_k, ff, d * ne, r, lw%w_down_exps)
+        call random_matrix(ggml_q8_0, d, fs, r, lw%w_gate_sh)
+        call random_matrix(ggml_q8_0, d, fs, r, lw%w_up_sh)
+        call random_matrix(ggml_q8_0, fs, d, r, lw%w_down_sh)
+      end associate
+    end do
+
+    call alloc_run_state(cfg, s)
+    call alloc_batch_state(cfg, b, 8)
+    call forward_batch(cfg, w, s, b, toks, 0, .false.)
+    call forward(cfg, w, s, 11, size(toks), .true.)
+    ref = s%logits
+
+    call gpu_set_kv_f16(.false.)
+    do c = 1, 3
+      ngl = merge(1, -1, c == 3)
+      mmq = c == 2
+      call gpu_set_mmq(mmq)
+      wg = w                                   ! gpu_offload releases the host copies
+      call gpu_offload(cfg, wg, g, ngl, n_done, 8)
+      call alloc_run_state(cfg, s, cfg%n_layers - n_done)
+      call alloc_batch_state(cfg, b, 8)
+      call forward_batch(cfg, wg, s, b, toks, 0, .false., g)
+      call forward(cfg, wg, s, 11, size(toks), .true., g)
+      got = s%logits
+      call gpu_free(g)
+      write (tag, '(a,i0,a,l1)') 'gpu MoE model ngl=', ngl, ' int8=', mmq
+      ! int8 activations through 2 random layers: ~2-3 % of max |logit| measured
+      ok = n_done == merge(1, 2, c == 3) .and. &
+           maxval(abs(got - ref)) <= merge(6e-2_sp, 2e-3_sp, mmq) * max(1.0_sp, maxval(abs(ref)))
+      call check(trim(tag) // ' == cpu', ok)
+      if (.not. ok) print '(a,i0,a,es10.3,a,es10.3)', '        layers on gpu ', n_done, &
+        ', max |gpu - cpu| ', maxval(abs(got - ref)), ' of ', maxval(abs(ref))
+    end do
+    call gpu_set_mmq(.true.)
+    call gpu_set_kv_f16(.true.)
+  end subroutine test_moe_gpu
+
+  !> expert e (1-based) of a stacked qmatrix with rows_per rows per expert
+  subroutine slice(m, e, rows_per, o)
+    type(qmatrix_t), intent(in)  :: m
+    integer,         intent(in)  :: e, rows_per
+    type(qmatrix_t), intent(out) :: o
+    o%gtype = m%gtype; o%n_in = m%n_in; o%n_out = rows_per; o%row_bytes = m%row_bytes
+    o%q = m%q(:, (e - 1) * rows_per + 1:e * rows_per)
+  end subroutine slice
 
 end program test_math

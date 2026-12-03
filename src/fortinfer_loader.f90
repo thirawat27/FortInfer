@@ -466,15 +466,20 @@ contains
     gguf_has_tensor = find_tensor(g, name) > 0
   end function gguf_has_tensor
 
-  !> Load a 2-D weight of GGML shape ne = [n_in, n_out] into a qmatrix.
-  subroutine load_qmatrix(g, name, n_in, n_out, m)
+  !> Load a 2-D weight of GGML shape ne = [n_in, n_out] into a qmatrix, or a
+  !> stacked 3-D MoE weight [n_in, n_out, n_exp] as n_out * n_exp rows.
+  subroutine load_qmatrix(g, name, n_in, n_out, m, n_exp)
     type(gguf_file_t), intent(inout) :: g
     character(len=*),  intent(in)    :: name
     integer,           intent(in)    :: n_in, n_out
     type(qmatrix_t),   intent(out)   :: m
-    integer      :: it, ios, bs
+    integer, intent(in), optional    :: n_exp
+    integer      :: it, ios, bs, ne3, n_rows
     integer(i64) :: fpos
 
+    ne3 = 1
+    if (present(n_exp)) ne3 = n_exp
+    n_rows = n_out * ne3
     if (.not. gguf_ok(g)) return
     it = find_tensor(g, name)
     if (it == 0) then
@@ -482,9 +487,10 @@ contains
       return
     end if
     associate (t => g%tensors(it))
-      if (t%ne(1) /= n_in .or. t%ne(2) /= n_out .or. t%ne(3) /= 1) then
+      if (t%ne(1) /= n_in .or. t%ne(2) /= n_out .or. t%ne(3) /= ne3 .or. t%ne(4) /= 1) then
         call fail(g, 'shape mismatch for ' // name // ': expected [' // itoa(n_in) // ',' // &
-                  itoa(n_out) // '] got [' // itoa(int(t%ne(1))) // ',' // itoa(int(t%ne(2))) // ']')
+                  itoa(n_out) // ',' // itoa(ne3) // '] got [' // itoa(int(t%ne(1))) // ',' // &
+                  itoa(int(t%ne(2))) // ',' // itoa(int(t%ne(3))) // ']')
         return
       end if
       if (.not. ggml_type_supported(t%gtype)) then
@@ -496,14 +502,14 @@ contains
         call fail(g, 'row length not a multiple of block size for ' // name)
         return
       end if
-      m%gtype = t%gtype; m%n_in = n_in; m%n_out = n_out
+      m%gtype = t%gtype; m%n_in = n_in; m%n_out = n_rows
       m%row_bytes = int(n_in / bs, i64) * ggml_block_bytes(t%gtype)
       fpos = g%data_start + t%offset
       if (t%gtype == ggml_f32) then
-        allocate(m%f(n_in, n_out))
+        allocate(m%f(n_in, n_rows))
         read (g%unit, pos=fpos, iostat=ios) m%f
       else
-        allocate(m%q(m%row_bytes, n_out))
+        allocate(m%q(m%row_bytes, n_rows))
         read (g%unit, pos=fpos, iostat=ios) m%q
       end if
       if (ios /= 0) call fail(g, 'read error for tensor ' // name)
@@ -556,16 +562,20 @@ contains
     cfg%name = gguf_get_str(g, 'general.name', cfg%arch)
     a = cfg%arch
     select case (a)
-    case ('llama')
+    case ('llama')                       ! also Mixtral (llama + <arch>.expert_count)
       cfg%rope_type = rope_norm
-    case ('qwen2', 'qwen3')
+      cfg%moe_norm_w = .true.
+    case ('qwen2', 'qwen3', 'qwen2moe', 'olmoe')
       cfg%rope_type = rope_neox
+    case ('qwen3moe')
+      cfg%rope_type = rope_neox
+      cfg%moe_norm_w = .true.
     case ('gemma', 'gemma2', 'gemma3')
       cfg%rope_type = rope_neox
       cfg%ffn_gelu  = .true.
     case default
       call fail(g, 'unsupported architecture "' // a // &
-                '" (supported: llama, qwen2, qwen3, gemma, gemma2, gemma3)')
+                '" (supported: llama/mixtral, qwen2, qwen3, qwen2moe, qwen3moe, olmoe, gemma, gemma2, gemma3)')
       return
     end select
 
@@ -581,6 +591,34 @@ contains
     cfg%ctx_train  = int(gguf_get_int(g, a // '.context_length', 2048))
     cfg%norm_eps   = real(gguf_get_real(g, a // '.attention.layer_norm_rms_epsilon', 1.0e-5_dp), sp)
     cfg%rope_theta = real(gguf_get_real(g, a // '.rope.freq_base', 10000.0_dp), sp)
+    ! Mixture of experts (llama.cpp build_moe_ffn, softmax gating).  Which archs
+    ! renormalise the top-k weights follows llama.cpp's graphs; a GGUF may
+    ! override it with <arch>.expert_weights_norm.
+    cfg%n_expert = int(gguf_get_int(g, a // '.expert_count', 0))
+    if (cfg%n_expert > 0) then
+      cfg%n_expert_used = int(gguf_get_int(g, a // '.expert_used_count', 0))
+      cfg%ff_exp   = int(gguf_get_int(g, a // '.expert_feed_forward_length', cfg%hidden_dim))
+      cfg%moe_norm_w = gguf_get_bool(g, a // '.expert_weights_norm', cfg%moe_norm_w)
+      if (a == 'qwen2moe') &
+        cfg%ff_shexp = int(gguf_get_int(g, a // '.expert_shared_feed_forward_length', cfg%hidden_dim))
+      if (cfg%hidden_dim <= 0) cfg%hidden_dim = cfg%ff_exp
+      if (cfg%n_expert_used <= 0 .or. cfg%n_expert_used > cfg%n_expert .or. cfg%ff_exp <= 0) then
+        call fail(g, 'bad MoE hyper-parameters (expert_used_count / expert_feed_forward_length)')
+        return
+      end if
+      if (gguf_get_int(g, a // '.expert_gating_func', 1) /= 1) then
+        call fail(g, 'only softmax expert gating is supported')
+        return
+      end if
+      if (abs(gguf_get_real(g, a // '.expert_weights_scale', 1.0_dp) - 1.0_dp) > 1.0e-6_dp .and. &
+          gguf_get_real(g, a // '.expert_weights_scale', 1.0_dp) /= 0.0_dp) then
+        call fail(g, 'expert_weights_scale is not supported')
+        return
+      end if
+    else if (any(a == [character(len=8) :: 'qwen2moe', 'qwen3moe', 'olmoe'])) then
+      call fail(g, a // ': missing ' // a // '.expert_count')
+      return
+    end if
     if (cfg%dim <= 0 .or. cfg%n_layers <= 0 .or. cfg%n_heads <= 0 .or. cfg%hidden_dim <= 0) then
       call fail(g, 'GGUF is missing core hyper-parameters for ' // a)
       return
@@ -630,6 +668,10 @@ contains
 
     q_dim  = cfg%n_heads * cfg%head_dim
     kv_dim = cfg%n_kv_heads * cfg%head_dim
+    if (cfg%has_qk_norm .and. q_dim /= cfg%head_dim) then
+      it = find_tensor(g, 'blk.0.attn_q_norm.weight')
+      cfg%qk_norm_full = g%tensors(it)%ne(1) == q_dim    ! OLMoE: one norm over all heads
+    end if
 
     call load_qmatrix(g, 'token_embd.weight', cfg%dim, cfg%vocab_size, w%token_embd)
     call load_vector(g, 'output_norm.weight', cfg%dim, w%output_norm)
@@ -667,7 +709,10 @@ contains
           call load_vector(g, p // 'attn_k.bias', kv_dim, lw%bk)
           call load_vector(g, p // 'attn_v.bias', kv_dim, lw%bv)
         end if
-        if (cfg%has_qk_norm) then
+        if (cfg%qk_norm_full) then
+          call load_vector(g, p // 'attn_q_norm.weight', q_dim,  lw%q_norm)
+          call load_vector(g, p // 'attn_k_norm.weight', kv_dim, lw%k_norm)
+        else if (cfg%has_qk_norm) then
           call load_vector(g, p // 'attn_q_norm.weight', cfg%head_dim, lw%q_norm)
           call load_vector(g, p // 'attn_k_norm.weight', cfg%head_dim, lw%k_norm)
         end if
@@ -676,9 +721,22 @@ contains
           call load_vector(g, p // 'post_attention_norm.weight', cfg%dim, lw%post_attn_norm)
           call load_vector(g, p // 'post_ffw_norm.weight',       cfg%dim, lw%post_ffn_norm)
         end if
-        call load_qmatrix(g, p // 'ffn_gate.weight', cfg%dim, cfg%hidden_dim, lw%w_gate)
-        call load_qmatrix(g, p // 'ffn_up.weight',   cfg%dim, cfg%hidden_dim, lw%w_up)
-        call load_qmatrix(g, p // 'ffn_down.weight', cfg%hidden_dim, cfg%dim, lw%w_down)
+        if (cfg%n_expert > 0) then
+          call load_qmatrix(g, p // 'ffn_gate_inp.weight',  cfg%dim, cfg%n_expert, lw%w_gate_inp)
+          call load_qmatrix(g, p // 'ffn_gate_exps.weight', cfg%dim, cfg%ff_exp, lw%w_gate_exps, cfg%n_expert)
+          call load_qmatrix(g, p // 'ffn_up_exps.weight',   cfg%dim, cfg%ff_exp, lw%w_up_exps,   cfg%n_expert)
+          call load_qmatrix(g, p // 'ffn_down_exps.weight', cfg%ff_exp, cfg%dim, lw%w_down_exps, cfg%n_expert)
+          if (cfg%ff_shexp > 0) then
+            call load_vector (g, p // 'ffn_gate_inp_shexp.weight', cfg%dim, lw%gate_inp_sh)
+            call load_qmatrix(g, p // 'ffn_gate_shexp.weight', cfg%dim, cfg%ff_shexp, lw%w_gate_sh)
+            call load_qmatrix(g, p // 'ffn_up_shexp.weight',   cfg%dim, cfg%ff_shexp, lw%w_up_sh)
+            call load_qmatrix(g, p // 'ffn_down_shexp.weight', cfg%ff_shexp, cfg%dim, lw%w_down_sh)
+          end if
+        else
+          call load_qmatrix(g, p // 'ffn_gate.weight', cfg%dim, cfg%hidden_dim, lw%w_gate)
+          call load_qmatrix(g, p // 'ffn_up.weight',   cfg%dim, cfg%hidden_dim, lw%w_up)
+          call load_qmatrix(g, p // 'ffn_down.weight', cfg%hidden_dim, cfg%dim, lw%w_down)
+        end if
       end associate
       if (.not. gguf_ok(g)) return
     end do

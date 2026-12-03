@@ -50,7 +50,7 @@ tensor-core kernels.
 
 | | |
 |---|---|
-| **Architectures** | `llama` (Llama 2/3/3.1, Mistral, TinyLlama, …), `qwen2` (QKV bias), `qwen3` (q/k RMSNorm, decoupled head_dim), `gemma3` (GEGLU, sliding-window attention, per-layer RoPE base, post-norms); `gemma` and `gemma2` (attention/logit softcap) implemented but not yet tested |
+| **Architectures** | `llama` (Llama 2/3/3.1, Mistral, TinyLlama, …), `qwen2` (QKV bias), `qwen3` (q/k RMSNorm, decoupled head_dim), `gemma3` (GEGLU, sliding-window attention, per-layer RoPE base, post-norms); `gemma` and `gemma2` (attention/logit softcap) implemented but not yet tested. **Mixture of experts:** `olmoe`, `qwen3moe`, `qwen2moe` (shared expert) and Mixtral (`llama` + `expert_count`), on CPU and GPU (verified on synthetic models; no real MoE model run yet) |
 | **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K. Weights stay in GGML block form in memory |
 | **GPU** | NVIDIA via the CUDA driver API, embedded PTX (tensor-core and dp4a builds), partial or full offload (`-ngl`), fp16 KV cache, CUDA graphs |
 | **CPU** | OpenMP, fused dequantize-and-dot kernels for every quant type, a persistent thread team with a spin barrier during decode |
@@ -215,7 +215,8 @@ Reproduce:
         ┌───────────────── per layer ─────────────────┐
         │ RMSNorm → Q,K,V → (bias / q-k norm) → RoPE  │   CPU: OpenMP mat-vec / mat-mul
         │ → GQA attention over the KV cache → Wo      │   GPU: int8 / f16 tensor-core MMQ,
-        │ → RMSNorm → SwiGLU / GEGLU FFN → residual   │        flash attention, CUDA graph
+        │ → RMSNorm → SwiGLU / GEGLU FFN (or top-k    │        flash attention, CUDA graph
+        │   MoE experts) → residual                   │
         └─────────────────────────────────────────────┘
                  │
                  ▼
@@ -232,6 +233,12 @@ Reproduce:
 - **Attention** is split-K flash-decoding: chunks with an online softmax, GQA
   heads that share a KV head in one block, and FlashAttention-2 on tensor cores
   for prefill.
+- **Mixture of experts** keeps the stacked expert tensors quantized and
+  addresses expert e as a byte offset into them. Decode runs the k selected
+  experts' rows as one work list for the thread team; prefill sorts the
+  tokens by expert so each expert's weights are read once per chunk. On the
+  GPU the host routes the tokens, then each active expert gathers its tokens
+  and reuses the ordinary mat-vec / int8 tensor-core kernels.
 - **Context shift** works like llama.cpp: when the context is full, it keeps
   the system prompt, drops the oldest half, and re-rotates the cached keys
   instead of recomputing them.
@@ -401,8 +408,16 @@ installer/fortinfer.iss       Windows installer (Inno Setup)
 
 - **Architectures:** llama, qwen2, qwen3 and gemma3 (tested with
   gemma-3-270m-it). gemma and gemma2 are implemented but untested. Gemma 2/3
-  27B (different attention scale), Phi, MoE and multimodal models are not
+  27B (different attention scale), Phi and multimodal models are not
   supported yet.
+- **Mixture of experts:** no real MoE GGUF has been run yet. The routing,
+  the shared expert and a synthetic 2-layer MoE model (GPU vs CPU, full and
+  partial offload) are unit-tested; coherence and speed on a real model
+  (e.g. OLMoE-1B-7B, Qwen3-30B-A3B) are unverified. Only softmax gating is supported (no
+  sigmoid / grouped routing as in DeepSeek or Llama 4), Mixtral needs the
+  merged `ffn_*_exps` tensors of current GGUFs, and GPU decode of MoE layers
+  runs without CUDA graphs (the host picks the experts after each router
+  mat-vec).
 - **Quantization:** IQ* types are not supported.
 - **Speed:** GPU prefill is at 46–80 % of llama.cpp and CPU decode at
   27–106 % (K-quants and Q5_x weakest: their int8 kernels were slower than

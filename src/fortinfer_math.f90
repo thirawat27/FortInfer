@@ -21,6 +21,7 @@ module fortinfer_math
   public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu, geglu
   public :: rope_apply, attention_gqa, attention_gqa_heads, argmax
   public :: matvec_part, team_range, team_barrier, set_cpu_int8, quantize_x8
+  public :: matvec_range, topk_desc, moe_route
 
   integer, parameter :: qk_max = 256   !< largest GGML block (K-quants)
 
@@ -475,10 +476,23 @@ contains
     real(sp),        intent(in)    :: x(:)
     real(sp),        intent(inout) :: y(:)
     integer,         intent(in)    :: tid, nt
-    real(sp) :: xs(w%n_in / 32)
-    integer  :: k, j0, j1
+    integer  :: j0, j1
 
     call team_range(w%n_out, tid, nt, j0, j1)
+    if (j0 > j1) return
+    call matvec_range(w, x, j0, j1, y(j0:j1))
+  end subroutine matvec_part
+
+  !> y(1:j1-j0+1) = rows j0..j1 of W x, on the calling thread.  Used for one
+  !> expert's slice of a stacked MoE weight (rows (e-1)*n+1 .. e*n).
+  subroutine matvec_range(w, x, j0, j1, y)
+    type(qmatrix_t), intent(in)    :: w
+    real(sp),        intent(in)    :: x(:)
+    integer,         intent(in)    :: j0, j1
+    real(sp),        intent(inout) :: y(:)
+    real(sp) :: xs(w%n_in / 32)
+    integer  :: k
+
     if (j0 > j1) return
     if (use_int8(w)) then
       call matvec_part_i8(w, x, y, j0, j1)
@@ -489,8 +503,8 @@ contains
         xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
       end do
     end if
-    call matvec_rows(w, x, xs, j0, j1, y(j0:j1))
-  end subroutine matvec_part
+    call matvec_rows(w, x, xs, j0, j1, y(1:j1 - j0 + 1))
+  end subroutine matvec_range
 
   !> Rows j0..j1 of W x, dispatched on the GGML type.
   pure subroutine matvec_rows(w, x, xs, j0, j1, y)
@@ -966,8 +980,8 @@ contains
     !$omp end parallel
   end subroutine matvec_i8
 
-  !> Team share j0..j1; each thread quantizes x itself (n_in values: cheaper
-  !> than a barrier).
+  !> Rows j0..j1 of W x into y(1:j1-j0+1); each thread quantizes x itself
+  !> (n_in values: cheaper than a barrier).
   subroutine matvec_part_i8(w, x, y, j0, j1)
     type(qmatrix_t), intent(in)    :: w
     real(sp),        intent(in)    :: x(:)
@@ -976,7 +990,7 @@ contains
     integer(i8) :: xq(w%n_in)
     real(sp)    :: dx(w%n_in / 32), sx(w%n_in / 32)
     call quantize_x8(x, xq, dx, sx)
-    call matvec_rows_i8(w, xq, dx, sx, j0, j1, y(j0:j1))
+    call matvec_rows_i8(w, xq, dx, sx, j0, j1, y(1:j1 - j0 + 1))
   end subroutine matvec_part_i8
 
   pure subroutine matvec_rows_i8(w, xq, dx, sx, j0, j1, y)
@@ -1299,27 +1313,34 @@ contains
   !> dequantized once per 32-token tile instead of once per token, so the
   !> memory traffic for W is divided by up to 32.  Rows are split across
   !> OpenMP threads exactly like `matvec`.
-  subroutine matmul_w(w, x, y)
+  subroutine matmul_w(w, x, y, row0)
     type(qmatrix_t), intent(in)    :: w
     real(sp),        intent(in)    :: x(:,:)      !< (n_in, T)
-    real(sp),        intent(inout) :: y(:,:)      !< (n_out, T)
-    integer :: tid, nt, chunk, j0, j1
+    real(sp),        intent(inout) :: y(:,:)      !< (n_out, T), or (rows, T) with row0
+    integer, intent(in), optional  :: row0        !< use W rows row0+1 .. row0+size(y,1) (MoE expert slice)
+    integer :: tid, nt, chunk, j0, j1, r0, nr
 
-    if (size(x, 2) == 1) then
+    r0 = 0; nr = w%n_out
+    if (present(row0)) then
+      r0 = row0; nr = size(y, 1)
+    end if
+    if (size(x, 2) == 1 .and. r0 == 0 .and. nr == w%n_out) then
       call matvec(w, x(:, 1), y(:, 1))
       return
     end if
-    !$omp parallel default(none) shared(w, x, y) private(tid, nt, chunk, j0, j1)
+    !$omp parallel default(none) shared(w, x, y, r0, nr) private(tid, nt, chunk, j0, j1)
     tid = 0; nt = 1
     !$ tid = omp_get_thread_num(); nt = omp_get_num_threads()
-    chunk = (w%n_out + nt - 1) / nt
+    chunk = (nr + nt - 1) / nt
     j0 = tid * chunk + 1
-    j1 = min(w%n_out, j0 + chunk - 1)
+    j1 = min(nr, j0 + chunk - 1)
     if (j0 <= j1) then
-      if (w%gtype == ggml_f32) then
-        call matmul_f32_rows(w%f(:, j0:j1), x, y(j0:j1, :))
+      if (size(x, 2) == 1) then
+        call matvec_range(w, x(:, 1), r0 + j0, r0 + j1, y(j0:j1, 1))
+      else if (w%gtype == ggml_f32) then
+        call matmul_f32_rows(w%f(:, r0 + j0:r0 + j1), x, y(j0:j1, :))
       else
-        call matmul_q_rows(w%q(:, j0:j1), w%gtype, w%n_in, x, y(j0:j1, :))
+        call matmul_q_rows(w%q(:, r0 + j0:r0 + j1), w%gtype, w%n_in, x, y(j0:j1, :))
       end if
     end if
     !$omp end parallel
@@ -1458,6 +1479,53 @@ contains
     x  = exp(x - mx)
     x  = x / sum(x)
   end subroutine softmax
+
+  !> idx(1:k) = indices of the k largest x, largest first; ties go to the
+  !> lower index (as a stable descending sort).  k <= size(x).
+  pure subroutine topk_desc(x, k, idx)
+    real(sp), intent(in)  :: x(:)
+    integer,  intent(in)  :: k
+    integer,  intent(out) :: idx(:)
+    integer :: i, n, p
+    n = 0                             ! idx(1:n) holds the best so far, sorted
+    do i = 1, size(x)
+      if (n < k) then
+        n = n + 1
+        p = n
+      else if (x(i) > x(idx(k))) then
+        p = k
+      else
+        cycle
+      end if
+      do while (p > 1)
+        if (.not. (x(i) > x(idx(p - 1)))) exit
+        idx(p) = idx(p - 1)
+        p = p - 1
+      end do
+      idx(p) = i
+    end do
+  end subroutine topk_desc
+
+  !> MoE router (llama.cpp build_moe_ffn, softmax gating): probabilities =
+  !> softmax(logits) over all experts, the k most probable are selected
+  !> (sel, 1-based), and their weights are the probabilities, divided by their
+  !> sum when norm_w (Qwen3-MoE, Mixtral; equal to a softmax over the top-k
+  !> logits).  logits is overwritten with the probabilities.
+  pure subroutine moe_route(logits, k, norm_w, sel, wts)
+    real(sp), intent(inout) :: logits(:)
+    integer,  intent(in)    :: k
+    logical,  intent(in)    :: norm_w
+    integer,  intent(out)   :: sel(:)
+    real(sp), intent(out)   :: wts(:)
+    real(sp) :: s
+    call softmax(logits)
+    call topk_desc(logits, k, sel)
+    wts(1:k) = logits(sel(1:k))
+    if (norm_w) then
+      s = max(sum(wts(1:k)), 6.103515625e-5_sp)   ! llama.cpp clamps to the smallest F16 normal
+      wts(1:k) = wts(1:k) / s
+    end if
+  end subroutine moe_route
 
   elemental real(sp) function silu(x)
     real(sp), intent(in) :: x

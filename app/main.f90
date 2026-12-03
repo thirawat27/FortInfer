@@ -254,6 +254,9 @@ contains
       write (error_unit, '(a,es10.3,a,f0.1)') 'rms eps    : ', c%norm_eps, '   rope theta: ', c%rope_theta
       write (error_unit, '(a,l1,a,l1,a,l1)') 'qkv bias   : ', c%has_qkv_bias, '   qk norm: ', &
         c%has_qk_norm, '   tied emb: ', c%tied_embeddings
+      if (c%n_expert > 0) write (error_unit, '(a,i0,a,i0,a,i0,a,i0,a,l1,a,l1)') 'moe        : ', &
+        c%n_expert, ' experts, top-', c%n_expert_used, ', expert ff ', c%ff_exp, ', shared ff ', c%ff_shexp, &
+        ', norm top-k ', c%moe_norm_w, ', full qk norm ', c%qk_norm_full
       write (error_unit, '(a,l1,a,f0.2)') 'rope_freqs : ', allocated(eng%w%rope_freqs), &
         '   rope linear scale: ', c%rope_scale
       if (c%swa_window > 0) write (error_unit, '(a,i0,a,i0,a,f0.1)') 'swa window : ', c%swa_window, &
@@ -321,7 +324,7 @@ contains
   subroutine usage()
     write (error_unit, '(a)') &
       'usage: fortinfer -m model.gguf [-p prompt] [options]', &
-      '  -m, --model PATH     GGUF model (llama, qwen2/3, gemma/2/3)', &
+      '  -m, --model PATH     GGUF model (llama/mixtral, qwen2/3, qwen2/3 MoE, olmoe, gemma/2/3)', &
       '  -p, --prompt TEXT    prompt text', &
       '  -f, --file PATH      read the prompt from a file', &
       '  -n, --n-predict N    max new tokens (default 128)', &

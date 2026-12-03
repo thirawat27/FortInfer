@@ -162,6 +162,44 @@ graph LR
     and halves lr when the loss climbs, and keeps the best prefix); momentum
     still yields a seed log (coefficients in closed form); only B is trained
     by default, because with B = 0 the A directions carry no gradient.
+19. **Mixture of experts (olmoe, qwen3moe, qwen2moe, Mixtral).** The stacked
+    GGUF expert tensors `ffn_{gate,up,down}_exps` [n_in, n_out, n_expert]
+    load as one `qmatrix_t` of n_out × n_expert rows, so expert e is rows
+    (e−1)·n_out+1 .. e·n_out, i.e. a byte offset into the quantized data; no
+    weight is copied or dequantized. Routing follows llama.cpp's
+    `build_moe_ffn` with softmax gating: softmax over all experts, top-k
+    (`topk_desc`, ties to the lower index), weights = the selected
+    probabilities, renormalised to sum 1 for qwen3moe and Mixtral
+    (`norm_w`, = softmax over the top-k logits) and not for qwen2moe / olmoe;
+    `<arch>.expert_weights_norm` overrides. qwen2moe adds the shared expert
+    times sigmoid(`ffn_gate_inp_shexp` · x). OLMoE's q/k RMSNorm spans the
+    whole q / k vector (`qk_norm_full`), not each head.
+    - **CPU decode:** inside the persistent team, the gate/up rows of the k
+      selected experts (plus the shared one) form one list split across the
+      threads (`matvec_range` on the expert's row range); each thread then
+      owns a slice of the output rows for every expert's down projection and
+      sums them in slot order. Three barriers per MoE block.
+    - **CPU prefill:** a counting sort groups the n·k (token, slot) pairs by
+      expert, the routed columns are gathered into one tile per expert, and
+      the work items are (expert, 64-row tile) pairs in one dynamically
+      scheduled loop, so each active expert's weights are read once per
+      chunk and a layer opens a few parallel regions, not 3 per expert.
+    - **GPU:** the router logits (and the shared-expert gate) are copied to
+      the host, which routes and sorts the pairs and uploads token indices
+      and weights. Per active expert, `fi_moe_gather` packs its tokens,
+      `g_matmul` runs on a `gpu_mat_t` view at the expert's offset (mat-vec,
+      dp4a or int8 tensor cores as for dense weights) and `fi_moe_scatter`
+      adds w × output back. The host round trip per layer means MoE decode
+      does not use CUDA graphs. `-ngl` sizes layers including the expert
+      tensors, so a model larger than VRAM keeps its first layers on the CPU.
+    - **Verified by** `test_math`: `topk_desc` / `moe_route` (both
+      normalisations), `moe_ffn_team` and `moe_ffn_batch` against a naive
+      per-expert reference built from separate slices (Q4_K / Q6_K experts,
+      with and without a shared expert), and a synthetic 2-layer MoE model
+      (full q/k norm, shared expert) whose prefill + decode logits on the GPU
+      match the CPU: FP32 kernels within 2e-3, int8 kernels within 6e-2 of
+      max |logit| (measured 2-3 %), and with one layer on each side. **Not
+      yet verified:** a real MoE GGUF (text quality, tok/s, llama.cpp parity).
 
 ## Every quant type: FortInfer vs llama.cpp (2026-12-03, afternoon round)
 Full tables, raw runs, method and reproduction steps: [BENCHMARKS.md](BENCHMARKS.md).
@@ -243,7 +281,7 @@ deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
 | 4 | Chat templates are detected by marker strings, not by executing the Jinja template. The Windows console input path (`ReadConsoleW`) was only built; the piped-stdin path was tested | Low | Try `-i` by typing Thai in a console |
 | 9 | BERT (WPM) and Gemma-4 tokenizer models are rejected | Low | Only needed with matching architectures |
 | 5 | IQ* quantization types are rejected at load | Low | Add grid tables + dequant if needed |
-| 6 | Architectures: llama, qwen2, qwen3, gemma, gemma2, gemma3. Only gemma3 was run end-to-end (gemma-3-270m-it); gemma and gemma2 share the code paths but no model was tested. Gemma 2/3 27B use a different attention scale (`1/sqrt(dim/n_heads)`), not implemented. Phi-3 (fused `attn_qkv`), Granite (scalar multipliers) and per-layer `sliding_window_pattern` arrays are rejected | Low | Test gemma2-2b; add Phi-3 / Granite when a model is available |
+| 6 | Architectures: llama (+ Mixtral MoE), qwen2, qwen3, qwen2moe, qwen3moe, olmoe, gemma, gemma2, gemma3. No MoE GGUF was run end-to-end yet (decision 19: unit tests and a synthetic model only), and sigmoid / grouped expert routing (DeepSeek, Llama 4) is rejected. Only gemma3 was run end-to-end (gemma-3-270m-it); gemma and gemma2 share the code paths but no model was tested. Gemma 2/3 27B use a different attention scale (`1/sqrt(dim/n_heads)`), not implemented. Phi-3 (fused `attn_qkv`), Granite (scalar multipliers) and per-layer `sliding_window_pattern` arrays are rejected | Low | Test gemma2-2b; add Phi-3 / Granite when a model is available |
 | 7 | One CUDA context per process; a C handle is not thread-safe | Low | Documented in `fortinfer_capi` |
 | 8 | The GPU backend needs `-D_WIN32` on Windows (gfortran defines no Windows macro) | Low | Set in `build.ps1`, `CMakeLists.txt` (`if(WIN32)`) and the `fpm.toml` notes |
 

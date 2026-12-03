@@ -15,6 +15,7 @@ module fortinfer_cuda
   use, intrinsic :: iso_c_binding
   use fortinfer_types
   use fortinfer_cuda_ptx, only: cuda_ptx_source, cuda_ptx_sm80
+  use fortinfer_math, only: moe_route
   implicit none
   private
 
@@ -271,6 +272,10 @@ module fortinfer_cuda
   type(c_ptr) :: k_matvec_f16 = c_null_ptr, k_matvec_q2k = c_null_ptr, k_matvec_q3k = c_null_ptr
   !> Decode mat-vec on int8 activations (dp4a) for Q4_K / Q5_K / Q6_K; mvq_rows = MVQ_R in gpu/kernels.cu.
   type(c_ptr) :: k_mvq_q4k = c_null_ptr, k_mvq_q5k = c_null_ptr, k_mvq_q6k = c_null_ptr
+  !> Mixture of experts: gather routed token columns / scatter-add weighted expert outputs.
+  !> Optional: without them (an older PTX image) MoE layers stay on the CPU.
+  type(c_ptr) :: k_moe_gather = c_null_ptr, k_moe_scatter = c_null_ptr
+  logical :: have_moe = .false.
   integer, parameter :: mvq_rows = 1
   !> GPU KV cache in fp16 (default, like llama.cpp: half the VRAM and half the
   !> bytes read per decoded token); fp32 keeps it bit-compatible with the CPU path.
@@ -315,6 +320,9 @@ module fortinfer_cuda
     integer(c_int64_t) :: post_attn_norm = 0, post_ffn_norm = 0   !< Gemma 2/3
     integer(c_int64_t) :: kcache = 0, vcache = 0
     type(gpu_mat_t) :: lqa, lqb, lva, lvb        !< LoRA A (dim, r) and scale*B (r, out) on q and v
+    !> MoE: router, stacked experts (expert e = rows (e-1)*n_out/n_expert+1 ..), shared expert
+    type(gpu_mat_t) :: w_gate_inp, w_gate_exps, w_up_exps, w_down_exps
+    type(gpu_mat_t) :: w_gate_sh, w_up_sh, w_down_sh, gate_inp_sh
   end type gpu_layer_t
 
   type, public :: gpu_model_t
@@ -334,6 +342,10 @@ module fortinfer_cuda
     !> q/att_out (q_dim, n_batch), att = split-K attention partials
     !> (head_dim + 2, ceil(max_seq / att_chunk), n_heads, n_batch)
     integer(c_int64_t) :: x = 0, xb = 0, xb2 = 0, hb = 0, hb2 = 0, q = 0, att = 0, att_out = 0, logits = 0
+    !> MoE scratch: gathered tokens moe_x / expert outputs moe_y (dim, n_batch), router
+    !> logits moe_r (n_expert + 1, n_batch), per-pair token columns moe_idx and weights
+    !> moe_w ((n_expert_used + 1) * n_batch)
+    integer(c_int64_t) :: moe_x = 0, moe_y = 0, moe_r = 0, moe_idx = 0, moe_w = 0
     integer(i64)       :: bytes = 0       !< device memory in use
   end type gpu_model_t
 
@@ -442,6 +454,11 @@ contains
     if (.not. get_fn('fi_rope_table', k_rope_table, msg)) return
     if (.not. get_fn('fi_rope_cs', k_rope_cs, msg)) return
     if (.not. get_fn('fi_attn_combine', k_attn_combine, msg)) return
+    block
+      character(len=:), allocatable :: msg2
+      have_moe = get_fn('fi_moe_gather', k_moe_gather, msg2)
+      if (have_moe) have_moe = get_fn('fi_moe_scatter', k_moe_scatter, msg2)
+    end block
     if (have_tc) then
       if (.not. get_fn('fi_tc_q4k', k_tc_q4k, msg)) return
       if (.not. get_fn('fi_tc_q5k', k_tc_q5k, msg)) return
@@ -661,14 +678,17 @@ contains
     integer(c_size_t) :: vfree, vtotal
     integer :: nb
     integer(i64) :: per_layer, kv_bytes, act_bytes, head_bytes, budget, att_floats
-    integer :: want, l, q_dim, kv_dim, max_in
+    integer :: want, l, q_dim, kv_dim, max_in, hid
+    type(qmatrix_t) :: gsh
     logical :: with_output
 
     n_done = 0
     if (.not. initialised .or. n_gpu == 0) return
+    if (cfg%n_expert > 0 .and. .not. have_moe) return
     q_dim  = cfg%n_heads * cfg%head_dim
     kv_dim = cfg%n_kv_heads * cfg%head_dim
-    max_in = max(cfg%dim, cfg%hidden_dim, cfg%n_heads * cfg%head_dim)
+    hid    = max(cfg%hidden_dim, cfg%ff_exp, cfg%ff_shexp)
+    max_in = max(cfg%dim, hid, cfg%n_heads * cfg%head_dim)
     want = cfg%n_layers
     if (n_gpu > 0) want = min(n_gpu, cfg%n_layers)
     ! attention scratch per token: chunk partials (m, l, acc(hd)) for every head
@@ -684,7 +704,12 @@ contains
                 mat_bytes(w%layers(1)%wv) + mat_bytes(w%layers(1)%wo) + &
                 mat_bytes(w%layers(1)%w_gate) + mat_bytes(w%layers(1)%w_up) + &
                 mat_bytes(w%layers(1)%w_down) + 4_i64 * (2 * cfg%dim + 2 * q_dim + 2 * kv_dim)
-    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * cfg%hidden_dim + 2 * q_dim + att_floats + 2 * kv_dim) + &
+    if (cfg%n_expert > 0) &            ! MoE layers: the dense FFN matrices are empty
+      per_layer = per_layer + mat_bytes(w%layers(1)%w_gate_inp) + mat_bytes(w%layers(1)%w_gate_exps) + &
+                  mat_bytes(w%layers(1)%w_up_exps) + mat_bytes(w%layers(1)%w_down_exps) + &
+                  mat_bytes(w%layers(1)%w_gate_sh) + mat_bytes(w%layers(1)%w_up_sh) + &
+                  mat_bytes(w%layers(1)%w_down_sh) + 4_i64 * cfg%dim
+    act_bytes = 4_i64 * nb * (3 * cfg%dim + 2 * hid + 2 * q_dim + att_floats + 2 * kv_dim) + &
                 4_i64 * cfg%vocab_size + &
                 int(nb, i64) * max_in * 5 / 4
     if (cfg%tied_embeddings) then
@@ -705,8 +730,15 @@ contains
     g%x       = dalloc(g, 4_i64 * nb * cfg%dim)
     g%xb      = dalloc(g, 4_i64 * nb * cfg%dim)
     g%xb2     = dalloc(g, 4_i64 * nb * cfg%dim)
-    g%hb      = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
-    g%hb2     = dalloc(g, 4_i64 * nb * cfg%hidden_dim)
+    g%hb      = dalloc(g, 4_i64 * nb * hid)
+    g%hb2     = dalloc(g, 4_i64 * nb * hid)
+    if (cfg%n_expert > 0) then
+      g%moe_x   = dalloc(g, 4_i64 * nb * cfg%dim)
+      g%moe_y   = dalloc(g, 4_i64 * nb * cfg%dim)
+      g%moe_r   = dalloc(g, 4_i64 * nb * (cfg%n_expert + 1))
+      g%moe_idx = dalloc(g, 4_i64 * nb * (cfg%n_expert_used + 1))
+      g%moe_w   = dalloc(g, 4_i64 * nb * (cfg%n_expert_used + 1))
+    end if
     g%q       = dalloc(g, 4_i64 * nb * q_dim)
     g%att_out = dalloc(g, 4_i64 * nb * q_dim)
     ! decode splits into chunks of down to att_chunk / 8 positions: >= 8 token slots
@@ -727,9 +759,24 @@ contains
         call upload_mat(g, h%wk, d%wk, .true.)
         call upload_mat(g, h%wv, d%wv, .true.)
         call upload_mat(g, h%wo, d%wo, .true.)
-        call upload_mat(g, h%w_gate, d%w_gate, .true.)
-        call upload_mat(g, h%w_up,   d%w_up,   .true.)
-        call upload_mat(g, h%w_down, d%w_down, .true.)
+        if (cfg%n_expert > 0) then
+          call upload_mat(g, h%w_gate_inp,  d%w_gate_inp,  .true.)
+          call upload_mat(g, h%w_gate_exps, d%w_gate_exps, .true.)
+          call upload_mat(g, h%w_up_exps,   d%w_up_exps,   .true.)
+          call upload_mat(g, h%w_down_exps, d%w_down_exps, .true.)
+          if (cfg%ff_shexp > 0) then
+            call upload_mat(g, h%w_gate_sh, d%w_gate_sh, .true.)
+            call upload_mat(g, h%w_up_sh,   d%w_up_sh,   .true.)
+            call upload_mat(g, h%w_down_sh, d%w_down_sh, .true.)
+            gsh%gtype = ggml_f32; gsh%n_in = cfg%dim; gsh%n_out = 1
+            gsh%f = reshape(h%gate_inp_sh, [cfg%dim, 1])
+            call upload_mat(g, gsh, d%gate_inp_sh, .true.)
+          end if
+        else
+          call upload_mat(g, h%w_gate, d%w_gate, .true.)
+          call upload_mat(g, h%w_up,   d%w_up,   .true.)
+          call upload_mat(g, h%w_down, d%w_down, .true.)
+        end if
         d%attn_norm = upload_vec(g, h%attn_norm)
         d%ffn_norm  = upload_vec(g, h%ffn_norm)
         if (cfg%has_qkv_bias) then
@@ -1356,7 +1403,10 @@ contains
       cs = g%rope_cs
       if (layer_local_rope(cfg, l)) cs = g%rope_cs_swa
       qn = 0; kn = 0
-      if (cfg%has_qk_norm) then
+      if (cfg%qk_norm_full) then             ! OLMoE: one RMSNorm over all heads (in place)
+        call g_rmsnorm(g%q,  g%q,  d%q_norm, q_dim,  cfg%norm_eps, n)
+        call g_rmsnorm(kslot, kslot, d%k_norm, kv_dim, cfg%norm_eps, n)
+      else if (cfg%has_qk_norm) then
         qn = d%q_norm; kn = d%k_norm
       end if
       kh = 0; vh = 0
@@ -1373,16 +1423,20 @@ contains
       pw = 0
       if (cfg%has_post_norm) pw = d%post_attn_norm
       call g_add_rmsnorm(g%x, g%xb2, pw, d%ffn_norm, g%xb, cfg%dim, cfg%norm_eps, n)
-      call keep_xq(.true.)                   ! gate and up share one quantized g%xb
-      call g_matmul(d%w_gate, g%xb, g%hb, n)
-      call g_matmul(d%w_up,   g%xb, g%hb2, n)
-      call keep_xq(.false.)
-      if (cfg%ffn_gelu) then
-        call g_geglu(g%hb, g%hb2, cfg%hidden_dim * n)
+      if (cfg%n_expert > 0) then
+        call g_moe_ffn(cfg, g, d, n)
       else
-        call g_swiglu(g%hb, g%hb2, cfg%hidden_dim * n)
+        call keep_xq(.true.)                   ! gate and up share one quantized g%xb
+        call g_matmul(d%w_gate, g%xb, g%hb, n)
+        call g_matmul(d%w_up,   g%xb, g%hb2, n)
+        call keep_xq(.false.)
+        if (cfg%ffn_gelu) then
+          call g_geglu(g%hb, g%hb2, cfg%hidden_dim * n)
+        else
+          call g_swiglu(g%hb, g%hb2, cfg%hidden_dim * n)
+        end if
+        call g_matmul(d%w_down, g%hb, g%xb2, n)
       end if
-      call g_matmul(d%w_down, g%hb, g%xb2, n)
       ! x += [post_ffn_norm](xb2); xb = RMSNorm(x) * attn_norm of the next layer
       pw = 0
       if (cfg%has_post_norm) pw = d%post_ffn_norm
@@ -1391,6 +1445,125 @@ contains
       call g_add_rmsnorm(g%x, g%xb2, pw, nw, g%xb, cfg%dim, cfg%norm_eps, n)
     end associate
   end subroutine gpu_layer_forward
+
+  !> MoE feed-forward of n token columns: g%xb (normed) -> g%xb2.  The router
+  !> logits are copied to the host, which picks the top-k experts per token
+  !> (moe_route, as the CPU path) and sorts the (token, slot) pairs by expert.
+  !> Each active expert then gathers its tokens into g%moe_x and runs its slice
+  !> of the stacked weights (a gpu_mat_t view at byte offset (e-1)*rows*row_bytes)
+  !> through the ordinary mat-vec / MMQ / tensor-core kernels, and the weighted
+  !> outputs are scatter-added into g%xb2.  One token (decode) skips the gather.
+  subroutine g_moe_ffn(cfg, g, d, n)
+    type(model_config_t), intent(in) :: cfg
+    type(gpu_model_t),    intent(in) :: g
+    type(gpu_layer_t),    intent(in) :: d
+    integer, intent(in) :: n
+    real(sp),       allocatable, target :: lg(:,:), wl(:), gs(:)
+    integer(c_int), allocatable, target :: idx(:)
+    integer,  allocatable :: sel(:,:), cnt(:), start(:)
+    real(sp), allocatable :: wts(:,:)
+    integer :: k, ff, dm, ne, t, i, e, m, p, np
+    integer(c_int64_t) :: xin
+    type(gpu_mat_t) :: wg, wu, wd
+
+    k = cfg%n_expert_used; ff = cfg%ff_exp; dm = cfg%dim; ne = cfg%n_expert
+    allocate(lg(ne, n), sel(k, n), wts(k, n), cnt(ne), start(ne + 1))
+    np = n * k
+    if (cfg%ff_shexp > 0) np = np + n
+    allocate(idx(np), wl(np))
+    call g_matmul(d%w_gate_inp, g%xb, g%moe_r, n)
+    call check(cuMemcpyDtoH(c_loc(lg), g%moe_r, int(4 * ne * n, c_size_t)), 'cuMemcpyDtoH')
+    cnt = 0
+    do t = 1, n
+      call moe_route(lg(:, t), k, cfg%moe_norm_w, sel(:, t), wts(:, t))
+      do i = 1, k
+        cnt(sel(i, t)) = cnt(sel(i, t)) + 1
+      end do
+    end do
+    start(1) = 1
+    do e = 1, ne
+      start(e + 1) = start(e) + cnt(e)
+    end do
+    cnt = 0
+    do t = 1, n
+      do i = 1, k
+        e = sel(i, t)
+        p = start(e) + cnt(e)
+        idx(p) = int(t - 1, c_int); wl(p) = wts(i, t)
+        cnt(e) = cnt(e) + 1
+      end do
+    end do
+    if (cfg%ff_shexp > 0) then                 ! shared expert: sigmoid(gate_inp_sh . x) per token
+      allocate(gs(n))
+      call g_matmul(d%gate_inp_sh, g%xb, g%moe_r, n)
+      call check(cuMemcpyDtoH(c_loc(gs), g%moe_r, int(4 * n, c_size_t)), 'cuMemcpyDtoH')
+      do t = 1, n
+        idx(n * k + t) = int(t - 1, c_int)
+        wl(n * k + t) = 1.0_sp / (1.0_sp + exp(-gs(t)))
+      end do
+    end if
+    call check(cuMemcpyHtoD(g%moe_idx, c_loc(idx), int(4 * np, c_size_t)), 'cuMemcpyHtoD')
+    call check(cuMemcpyHtoD(g%moe_w,   c_loc(wl),  int(4 * np, c_size_t)), 'cuMemcpyHtoD')
+    call check(cuMemsetD8(g%xb2, 0_c_signed_char, int(4_i64 * dm * n, c_size_t)), 'cuMemsetD8')
+
+    do e = 1, ne
+      m = cnt(e)
+      if (m == 0) cycle
+      p = start(e) - 1                         ! 0-based offset of this expert's pairs
+      xin = g%xb
+      if (n > 1) then
+        call g_moe_gather(g%xb, g%moe_x, g%moe_idx + 4_c_int64_t * p, dm, m)
+        xin = g%moe_x
+      end if
+      wg = expert_view(d%w_gate_exps, e, ff)
+      wu = expert_view(d%w_up_exps,   e, ff)
+      wd = expert_view(d%w_down_exps, e, dm)
+      call keep_xq(.true.)
+      call g_matmul(wg, xin, g%hb,  m)
+      call g_matmul(wu, xin, g%hb2, m)
+      call keep_xq(.false.)
+      call g_swiglu(g%hb, g%hb2, ff * m)
+      call g_matmul(wd, g%hb, g%moe_y, m)
+      call g_moe_scatter(g%xb2, g%moe_y, g%moe_idx + 4_c_int64_t * p, g%moe_w + 4_c_int64_t * p, dm, m)
+    end do
+    if (cfg%ff_shexp > 0) then
+      call keep_xq(.true.)
+      call g_matmul(d%w_gate_sh, g%xb, g%hb,  n)
+      call g_matmul(d%w_up_sh,   g%xb, g%hb2, n)
+      call keep_xq(.false.)
+      call g_swiglu(g%hb, g%hb2, cfg%ff_shexp * n)
+      call g_matmul(d%w_down_sh, g%hb, g%moe_y, n)
+      call g_moe_scatter(g%xb2, g%moe_y, g%moe_idx + 4_c_int64_t * n * k, g%moe_w + 4_c_int64_t * n * k, dm, n)
+    end if
+  end subroutine g_moe_ffn
+
+  !> Expert e (1-based) of a stacked weight: rows (e-1)*rows+1 .. e*rows.
+  pure function expert_view(m, e, rows) result(v)
+    type(gpu_mat_t), intent(in) :: m
+    integer,         intent(in) :: e, rows
+    type(gpu_mat_t) :: v
+    v = m
+    v%n_out = rows
+    v%ptr = m%ptr + int(e - 1, c_int64_t) * rows * m%row_bytes
+  end function expert_view
+
+  subroutine g_moe_gather(x, xg, idx, dim, m)
+    integer(c_int64_t), intent(in) :: x, xg, idx
+    integer, intent(in) :: dim, m
+    integer(c_int64_t), target :: a_x, a_g, a_i
+    integer(c_int), target :: a_n
+    a_x = x; a_g = xg; a_i = idx; a_n = dim
+    call launch(k_moe_gather, m, 256, [c_loc(a_x), c_loc(a_g), c_loc(a_i), c_loc(a_n)])
+  end subroutine g_moe_gather
+
+  subroutine g_moe_scatter(y, yg, idx, w, dim, m)
+    integer(c_int64_t), intent(in) :: y, yg, idx, w
+    integer, intent(in) :: dim, m
+    integer(c_int64_t), target :: a_y, a_g, a_i, a_w
+    integer(c_int), target :: a_n
+    a_y = y; a_g = yg; a_i = idx; a_w = w; a_n = dim
+    call launch(k_moe_scatter, m, 256, [c_loc(a_y), c_loc(a_g), c_loc(a_i), c_loc(a_w), c_loc(a_n)])
+  end subroutine g_moe_scatter
 
   !> Context shift on the GPU layers: drop cache positions n_keep .. n_keep+d-1
   !> (0-based), move positions n_keep+d .. n_past-1 down by d, and rotate the
@@ -1449,7 +1622,8 @@ contains
     integer :: l
     logical :: capture
 
-    capture = have_graphs .and. use_graphs .and. .not. prof_on   ! events need direct launches
+    ! events need direct launches; MoE routing reads the router logits on the host mid-layer
+    capture = have_graphs .and. use_graphs .and. .not. prof_on .and. cfg%n_expert == 0
     if (capture) call check(cuStreamBeginCapture(stream, 2_c_int), 'cuStreamBeginCapture')   ! relaxed
     do l = g%first_layer, cfg%n_layers
       call gpu_layer_forward(cfg, g, l, pos, 1)

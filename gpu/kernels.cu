@@ -2215,3 +2215,23 @@ extern "C" __global__ void fi_nll(const float* L, int vocab, const float* tgt, f
         out[t] = m + logf(s) - lt;
     }
 }
+
+// ---- Mixture of experts.  The host routes the tokens, sorts the (token, slot)
+// pairs by expert and uploads, per expert, the token columns idx (0-based) and
+// their router weights w.  fi_moe_gather copies the routed columns of X into a
+// contiguous tile Xg (so the expert's slice of the stacked weights runs through
+// the ordinary mat-mul kernels); fi_moe_scatter adds w * Yg back into Y.  A
+// token picks an expert at most once, so one launch never writes a column twice.
+// Launch: grid m (routed columns), block 256.
+extern "C" __global__ void fi_moe_gather(const float* X, float* Xg, const int* idx, int n) {
+    const float* src = X + (long long)idx[blockIdx.x] * n;
+    float* dst = Xg + (long long)blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+extern "C" __global__ void fi_moe_scatter(float* Y, const float* Yg, const int* idx, const float* w, int n) {
+    float* dst = Y + (long long)idx[blockIdx.x] * n;
+    const float* src = Yg + (long long)blockIdx.x * n;
+    const float a = w[blockIdx.x];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] += a * src[i];
+}

@@ -63,6 +63,14 @@ module fortinfer_types
     real(sp) :: rope_theta_swa = 0.0_sp  !< RoPE base of sliding-window layers, no rope_freqs (0 = rope_theta)
     real(sp) :: attn_softcap  = 0.0_sp   !< scores -> c tanh(scores / c) (Gemma 2; 0 = off)
     real(sp) :: final_softcap = 0.0_sp   !< same for the logits
+    ! ---- OLMoE: RMSNorm over the whole q / k vector (not per head)
+    logical  :: qk_norm_full  = .false.
+    ! ---- Mixture of experts (qwen2moe, qwen3moe, mixtral, olmoe)
+    integer  :: n_expert      = 0        !< experts per layer (0 = dense FFN)
+    integer  :: n_expert_used = 0        !< experts selected per token (top-k)
+    integer  :: ff_exp        = 0        !< hidden width of one expert
+    integer  :: ff_shexp      = 0        !< hidden width of the shared expert (qwen2moe; 0 = none)
+    logical  :: moe_norm_w    = .false.  !< renormalise the top-k weights to sum 1 (qwen3moe, mixtral)
   end type model_config_t
 
   !> A (possibly quantized) weight matrix of logical shape (n_in, n_out).
@@ -83,6 +91,14 @@ module fortinfer_types
     real(sp), allocatable :: q_norm(:), k_norm(:)         !< optional per-head norm (qwen3)
     real(sp), allocatable :: post_attn_norm(:), post_ffn_norm(:)  !< optional (gemma2/3)
     type(qmatrix_t) :: w_gate, w_up, w_down
+    ! ---- MoE: the experts' weights are stacked GGML tensors [n_in, n_out, n_expert],
+    ! held as one qmatrix of n_out * n_expert rows; expert e (1-based) is rows
+    ! (e-1)*n_out+1 .. e*n_out, i.e. byte offset (e-1)*n_out*row_bytes.
+    type(qmatrix_t) :: w_gate_inp                      !< router (dim, n_expert)
+    type(qmatrix_t) :: w_gate_exps, w_up_exps          !< (dim, ff_exp * n_expert)
+    type(qmatrix_t) :: w_down_exps                     !< (ff_exp, dim * n_expert)
+    type(qmatrix_t) :: w_gate_sh, w_up_sh, w_down_sh   !< shared expert (qwen2moe)
+    real(sp), allocatable :: gate_inp_sh(:)            !< (dim) sigmoid gate of the shared expert
   end type layer_weights_t
 
   type, public :: model_weights_t
@@ -104,6 +120,13 @@ module fortinfer_types
     real(sp), allocatable :: logits(:)                     !< (vocab)
     real(sp), allocatable :: key_cache(:,:,:,:)            !< (head_dim, n_kv, max_seq, n_layers)
     real(sp), allocatable :: value_cache(:,:,:,:)
+    ! ---- MoE (allocated when cfg%n_expert > 0)
+    real(sp), allocatable :: router(:)                     !< (n_expert) logits -> probabilities
+    integer,  allocatable :: sel(:)                        !< (n_expert_used) selected experts, 1-based
+    real(sp), allocatable :: wts(:)                        !< (n_expert_used) their weights
+    real(sp), allocatable :: he(:,:), he2(:,:)             !< (max(ff_exp, ff_shexp), n_expert_used + 1)
+    real(sp), allocatable :: ye(:,:)                       !< (dim, n_expert_used + 1) expert outputs
+    real(sp) :: sh_gate = 0                                !< sigmoid gate of the shared expert
   end type run_state_t
 
   !> Activations for a batch of up to n_max prompt tokens (column t = token t).
@@ -113,6 +136,9 @@ module fortinfer_types
     real(sp), allocatable :: hb(:,:), hb2(:,:)             !< (hidden_dim, n_max)
     real(sp), allocatable :: q(:,:), att_out(:,:)          !< (q_dim, n_max)
     real(sp), allocatable :: k(:,:), v(:,:)                !< (kv_dim, n_max)
+    real(sp), allocatable :: router(:,:)                   !< (n_expert, n_max)  MoE only
+    integer,  allocatable :: sel(:,:)                      !< (n_expert_used, n_max)
+    real(sp), allocatable :: wts(:,:)                      !< (n_expert_used, n_max)
   end type batch_state_t
 
   public :: alloc_run_state, alloc_batch_state, layer_window, layer_local_rope
@@ -154,6 +180,13 @@ contains
     allocate(s%q(q_dim), s%att_out(q_dim), s%k(kv_dim), s%v(kv_dim))
     allocate(s%att(cfg%max_seq, cfg%n_heads))
     allocate(s%logits(cfg%vocab_size))
+    if (cfg%n_expert > 0) then
+      allocate(s%router(cfg%n_expert), s%sel(cfg%n_expert_used), s%wts(cfg%n_expert_used))
+      allocate(s%he (max(cfg%ff_exp, cfg%ff_shexp), cfg%n_expert_used + 1))
+      allocate(s%he2(max(cfg%ff_exp, cfg%ff_shexp), cfg%n_expert_used + 1))
+      allocate(s%ye(cfg%dim, cfg%n_expert_used + 1))
+      s%router = 0; s%sel = 1; s%wts = 0; s%he = 0; s%he2 = 0; s%ye = 0
+    end if
     nl = cfg%n_layers
     if (present(n_cache_layers)) nl = max(0, min(n_cache_layers, cfg%n_layers))
     allocate(s%key_cache  (cfg%head_dim, cfg%n_kv_heads, cfg%max_seq, nl))
@@ -176,6 +209,10 @@ contains
     allocate(b%q(q_dim, n_max), b%att_out(q_dim, n_max), b%k(kv_dim, n_max), b%v(kv_dim, n_max))
     b%x = 0; b%xb = 0; b%xb2 = 0; b%hb = 0; b%hb2 = 0
     b%q = 0; b%att_out = 0; b%k = 0; b%v = 0
+    if (cfg%n_expert > 0) then
+      allocate(b%router(cfg%n_expert, n_max), b%sel(cfg%n_expert_used, n_max), b%wts(cfg%n_expert_used, n_max))
+      b%router = 0; b%sel = 1; b%wts = 0
+    end if
   end subroutine alloc_batch_state
 
 end module fortinfer_types

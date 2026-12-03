@@ -20,6 +20,7 @@ module fortinfer_transformer
   private
 
   public :: forward, forward_batch, embed_token, kv_shift
+  public :: moe_ffn_team, moe_ffn_batch   ! for the unit tests
 
 contains
 
@@ -137,7 +138,10 @@ contains
             s%k = s%k + lw%bk
             s%v = s%v + lw%bv
           end if
-          if (cfg%has_qk_norm) then
+          if (cfg%qk_norm_full) then
+            call rmsnorm_heads(s%q, lw%q_norm, hd * nh,  1, cfg%norm_eps)
+            call rmsnorm_heads(s%k, lw%k_norm, hd * nkv, 1, cfg%norm_eps)
+          else if (cfg%has_qk_norm) then
             call rmsnorm_heads(s%q, lw%q_norm, hd, nh,  cfg%norm_eps)
             call rmsnorm_heads(s%k, lw%k_norm, hd, nkv, cfg%norm_eps)
           end if
@@ -166,20 +170,24 @@ contains
           call rmsnorm(s%xb, s%x, lw%ffn_norm, cfg%norm_eps)
         end if
         call team_barrier(nt)
-        call matvec_part(lw%w_gate, s%xb, s%hb, tid, nt)
-        call matvec_part(lw%w_up,   s%xb, s%hb2, tid, nt)
-        ! gate and up have the same rows per thread, so SwiGLU needs no barrier
-        call team_range(size(s%hb), tid, nt, j0, j1)
-        if (j0 <= j1) then
-          if (cfg%ffn_gelu) then
-            call geglu(s%hb(j0:j1), s%hb2(j0:j1))
-          else
-            call swiglu(s%hb(j0:j1), s%hb2(j0:j1))
+        if (cfg%n_expert > 0) then
+          call moe_ffn_team(cfg, lw, s, tid, nt)
+        else
+          call matvec_part(lw%w_gate, s%xb, s%hb, tid, nt)
+          call matvec_part(lw%w_up,   s%xb, s%hb2, tid, nt)
+          ! gate and up have the same rows per thread, so SwiGLU needs no barrier
+          call team_range(size(s%hb), tid, nt, j0, j1)
+          if (j0 <= j1) then
+            if (cfg%ffn_gelu) then
+              call geglu(s%hb(j0:j1), s%hb2(j0:j1))
+            else
+              call swiglu(s%hb(j0:j1), s%hb2(j0:j1))
+            end if
           end if
+          call team_barrier(nt)
+          call matvec_part(lw%w_down, s%hb, s%xb2, tid, nt)
+          call team_barrier(nt)
         end if
-        call team_barrier(nt)
-        call matvec_part(lw%w_down, s%hb, s%xb2, tid, nt)
-        call team_barrier(nt)
         if (tid == 0) then
           if (cfg%has_post_norm) then
             call rmsnorm(s%xb, s%xb2, lw%post_ffn_norm, cfg%norm_eps)
@@ -274,7 +282,10 @@ contains
             b%k(:, t) = b%k(:, t) + lw%bk
             b%v(:, t) = b%v(:, t) + lw%bv
           end if
-          if (cfg%has_qk_norm) then
+          if (cfg%qk_norm_full) then
+            call rmsnorm_heads(b%q(:, t), lw%q_norm, hd * nh,  1, cfg%norm_eps)
+            call rmsnorm_heads(b%k(:, t), lw%k_norm, hd * nkv, 1, cfg%norm_eps)
+          else if (cfg%has_qk_norm) then
             call rmsnorm_heads(b%q(:, t), lw%q_norm, hd, nh,  cfg%norm_eps)
             call rmsnorm_heads(b%k(:, t), lw%k_norm, hd, nkv, cfg%norm_eps)
           end if
@@ -307,18 +318,22 @@ contains
           call rmsnorm(b%xb(:, t), b%x(:, t), lw%ffn_norm, cfg%norm_eps)
         end do
         !$omp end parallel do
-        call matmul_w(lw%w_gate, xb, b%hb(:, 1:n))
-        call matmul_w(lw%w_up,   xb, b%hb2(:, 1:n))
-        !$omp parallel do default(shared) private(t)
-        do t = 1, n
-          if (cfg%ffn_gelu) then
-            call geglu(b%hb(:, t), b%hb2(:, t))
-          else
-            call swiglu(b%hb(:, t), b%hb2(:, t))
-          end if
-        end do
-        !$omp end parallel do
-        call matmul_w(lw%w_down, b%hb(:, 1:n), xb2)
+        if (cfg%n_expert > 0) then
+          call moe_ffn_batch(cfg, lw, b, n)
+        else
+          call matmul_w(lw%w_gate, xb, b%hb(:, 1:n))
+          call matmul_w(lw%w_up,   xb, b%hb2(:, 1:n))
+          !$omp parallel do default(shared) private(t)
+          do t = 1, n
+            if (cfg%ffn_gelu) then
+              call geglu(b%hb(:, t), b%hb2(:, t))
+            else
+              call swiglu(b%hb(:, t), b%hb2(:, t))
+            end if
+          end do
+          !$omp end parallel do
+          call matmul_w(lw%w_down, b%hb(:, 1:n), xb2)
+        end if
         call add_residual(lw%post_ffn_norm)
       end associate
     end do
@@ -367,5 +382,197 @@ contains
       !$omp end parallel do
     end subroutine add_residual
   end subroutine forward_batch
+
+  ! ------------------------------------------------------ mixture of experts --
+
+  !> MoE feed-forward of one token, run by every thread of the decode team.
+  !> In: s%xb (normed residual).  Out: s%xb2 = sum_i wts(i) * expert_sel(i)(xb)
+  !> (+ sigmoid-gated shared expert).  The gate/up rows of the k selected
+  !> experts (and the shared one) are one list split across the team, then each
+  !> thread owns a slice of the output rows for every expert's down projection,
+  !> so the whole block costs three barriers.
+  subroutine moe_ffn_team(cfg, lw, s, tid, nt)
+    type(model_config_t),  intent(in)    :: cfg
+    type(layer_weights_t), intent(in)    :: lw
+    type(run_state_t),     intent(inout) :: s
+    integer,               intent(in)    :: tid, nt
+    integer :: k, ff, fs, d, nrow, j0, j1, r, i, r0, r1, e, o
+
+    k = cfg%n_expert_used; ff = cfg%ff_exp; fs = cfg%ff_shexp; d = cfg%dim
+    call matvec_part(lw%w_gate_inp, s%xb, s%router, tid, nt)
+    call team_barrier(nt)
+    if (tid == 0) then
+      call moe_route(s%router, k, cfg%moe_norm_w, s%sel, s%wts)
+      if (fs > 0) s%sh_gate = 1.0_sp / (1.0_sp + exp(-dot_product(lw%gate_inp_sh, s%xb)))
+    end if
+    call team_barrier(nt)
+
+    nrow = k * ff + fs
+    call team_range(nrow, tid, nt, j0, j1)
+    r = j0
+    do while (r <= j1)
+      if (r <= k * ff) then
+        i = (r - 1) / ff + 1                 ! slot, rows r0..r1 of its expert
+        r0 = r - (i - 1) * ff
+        r1 = min(ff, j1 - (i - 1) * ff)
+        o = (s%sel(i) - 1) * ff
+        call matvec_range(lw%w_gate_exps, s%xb, o + r0, o + r1, s%he(r0:r1, i))
+        call matvec_range(lw%w_up_exps,   s%xb, o + r0, o + r1, s%he2(r0:r1, i))
+      else
+        i = k + 1                            ! shared expert
+        r0 = r - k * ff
+        r1 = j1 - k * ff
+        call matvec_range(lw%w_gate_sh, s%xb, r0, r1, s%he(r0:r1, i))
+        call matvec_range(lw%w_up_sh,   s%xb, r0, r1, s%he2(r0:r1, i))
+      end if
+      call swiglu(s%he(r0:r1, i), s%he2(r0:r1, i))
+      r = r + (r1 - r0 + 1)
+    end do
+    call team_barrier(nt)
+
+    call team_range(d, tid, nt, j0, j1)
+    if (j0 <= j1) then
+      s%xb2(j0:j1) = 0.0_sp
+      do i = 1, k
+        e = s%sel(i)
+        call matvec_range(lw%w_down_exps, s%he(1:ff, i), (e - 1) * d + j0, (e - 1) * d + j1, s%ye(j0:j1, i))
+        s%xb2(j0:j1) = s%xb2(j0:j1) + s%wts(i) * s%ye(j0:j1, i)
+      end do
+      if (fs > 0) then
+        call matvec_range(lw%w_down_sh, s%he(1:fs, k + 1), j0, j1, s%ye(j0:j1, k + 1))
+        s%xb2(j0:j1) = s%xb2(j0:j1) + s%sh_gate * s%ye(j0:j1, k + 1)
+      end if
+    end if
+    call team_barrier(nt)
+  end subroutine moe_ffn_team
+
+  !> Rows j0..j1 of W times a token tile, on the calling thread.
+  subroutine rows_mm(w, j0, j1, x, y)
+    type(qmatrix_t), intent(in)    :: w
+    integer,         intent(in)    :: j0, j1
+    real(sp),        intent(in)    :: x(:,:)
+    real(sp),        intent(inout) :: y(:,:)
+    if (w%gtype == ggml_f32) then
+      call matmul_f32_rows(w%f(:, j0:j1), x, y)
+    else
+      call matmul_q_rows(w%q(:, j0:j1), w%gtype, w%n_in, x, y)
+    end if
+  end subroutine rows_mm
+
+  !> MoE feed-forward of a prompt chunk: b%xb(:, 1:n) -> b%xb2(:, 1:n).
+  !> Tokens are grouped by expert (counting sort of the n*k (token, slot)
+  !> pairs), so each expert's weights are read once per chunk and multiplied by
+  !> the tile of tokens routed to it.  The work items are (expert, 64-row tile)
+  !> pairs in one dynamically scheduled loop, so a layer opens a handful of
+  !> parallel regions however many experts are active.
+  subroutine moe_ffn_batch(cfg, lw, b, n)
+    type(model_config_t),  intent(in)    :: cfg
+    type(layer_weights_t), intent(in)    :: lw
+    type(batch_state_t),   intent(inout) :: b
+    integer,               intent(in)    :: n
+    integer, parameter :: rt = 64
+    real(sp), allocatable :: xg(:,:), hg(:,:), hg2(:,:), yg(:,:), hs(:,:), hs2(:,:), ys(:,:)
+    integer,  allocatable :: cnt(:), start(:), slot_of(:,:), item_e(:), item_r(:)
+    integer  :: k, ff, fs, d, ne, t, i, e, p, it, n_items, r0, r1, s0, s1
+    real(sp) :: gsh
+
+    k = cfg%n_expert_used; ff = cfg%ff_exp; fs = cfg%ff_shexp; d = cfg%dim; ne = cfg%n_expert
+    call matmul_w(lw%w_gate_inp, b%xb(:, 1:n), b%router(:, 1:n))
+    !$omp parallel do default(shared) private(t)
+    do t = 1, n
+      call moe_route(b%router(:, t), k, cfg%moe_norm_w, b%sel(:, t), b%wts(:, t))
+    end do
+    !$omp end parallel do
+
+    allocate(cnt(ne), start(ne + 1), slot_of(k, n))
+    cnt = 0
+    do t = 1, n
+      do i = 1, k
+        cnt(b%sel(i, t)) = cnt(b%sel(i, t)) + 1
+      end do
+    end do
+    start(1) = 1
+    do e = 1, ne
+      start(e + 1) = start(e) + cnt(e)
+    end do
+    cnt = 0
+    do t = 1, n
+      do i = 1, k
+        e = b%sel(i, t)
+        slot_of(i, t) = start(e) + cnt(e)
+        cnt(e) = cnt(e) + 1
+      end do
+    end do
+
+    allocate(xg(d, n * k), hg(ff, n * k), hg2(ff, n * k), yg(d, n * k))
+    !$omp parallel do default(shared) private(t, i)
+    do t = 1, n
+      do i = 1, k
+        xg(:, slot_of(i, t)) = b%xb(:, t)
+      end do
+    end do
+    !$omp end parallel do
+
+    ! gate/up + SwiGLU: items (expert, tile of rt rows of ff)
+    allocate(item_e(ne * ((max(ff, d) + rt - 1) / rt)))
+    allocate(item_r(size(item_e)))
+    n_items = 0
+    do e = 1, ne
+      if (cnt(e) == 0) cycle
+      do r0 = 1, ff, rt
+        n_items = n_items + 1
+        item_e(n_items) = e; item_r(n_items) = r0
+      end do
+    end do
+    !$omp parallel do default(shared) private(it, e, r0, r1, s0, s1) schedule(dynamic)
+    do it = 1, n_items
+      e = item_e(it); r0 = item_r(it); r1 = min(ff, r0 + rt - 1)
+      s0 = start(e); s1 = start(e + 1) - 1
+      call rows_mm(lw%w_gate_exps, (e - 1) * ff + r0, (e - 1) * ff + r1, xg(:, s0:s1), hg(r0:r1, s0:s1))
+      call rows_mm(lw%w_up_exps,   (e - 1) * ff + r0, (e - 1) * ff + r1, xg(:, s0:s1), hg2(r0:r1, s0:s1))
+      call swiglu(hg(r0:r1, s0:s1), hg2(r0:r1, s0:s1))
+    end do
+    !$omp end parallel do
+
+    ! down: items (expert, tile of rt rows of dim)
+    n_items = 0
+    do e = 1, ne
+      if (cnt(e) == 0) cycle
+      do r0 = 1, d, rt
+        n_items = n_items + 1
+        item_e(n_items) = e; item_r(n_items) = r0
+      end do
+    end do
+    !$omp parallel do default(shared) private(it, e, r0, r1, s0, s1) schedule(dynamic)
+    do it = 1, n_items
+      e = item_e(it); r0 = item_r(it); r1 = min(d, r0 + rt - 1)
+      s0 = start(e); s1 = start(e + 1) - 1
+      call rows_mm(lw%w_down_exps, (e - 1) * d + r0, (e - 1) * d + r1, hg(:, s0:s1), yg(r0:r1, s0:s1))
+    end do
+    !$omp end parallel do
+
+    if (fs > 0) then
+      allocate(hs(fs, n), hs2(fs, n), ys(d, n))
+      call matmul_w(lw%w_gate_sh, b%xb(:, 1:n), hs)
+      call matmul_w(lw%w_up_sh,   b%xb(:, 1:n), hs2)
+      call swiglu(hs, hs2)
+      call matmul_w(lw%w_down_sh, hs, ys)
+    end if
+
+    ! weighted sum per token, in slot order (as the decode path)
+    !$omp parallel do default(shared) private(t, i, p, gsh)
+    do t = 1, n
+      b%xb2(:, t) = 0.0_sp
+      do i = 1, k
+        p = slot_of(i, t)
+        b%xb2(:, t) = b%xb2(:, t) + b%wts(i, t) * yg(:, p)
+      end do
+      if (fs > 0) then
+        gsh = 1.0_sp / (1.0_sp + exp(-dot_product(lw%gate_inp_sh, b%xb(:, t))))
+        b%xb2(:, t) = b%xb2(:, t) + gsh * ys(:, t)
+      end if
+    end do
+    !$omp end parallel do
+  end subroutine moe_ffn_batch
 
 end module fortinfer_transformer
