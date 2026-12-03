@@ -73,6 +73,29 @@ the same prompt, run back to back.
 | CPU decode | 27–81 % | Gemma3 81 %, Q8_0 80 % | Q2_K 27 % |
 | CPU prompt | 27–79 % | Q5_1 79 %, Q4_1 74 % | Q4_K, Q6_K 27 % |
 
+### Head-to-head scoreboard
+
+Each cell is FortInfer's speed as a share of llama.cpp (100 % = equal).
+🟢 ≥ 80 % · 🟡 60–79 % · 🟠 40–59 % · 🔴 < 40 %. llama.cpp is faster in all
+48 cells. "Average" is the plain mean of the four columns, used here only to
+rank the models.
+
+| Model | GPU decode | GPU prompt | CPU decode | CPU prompt | **Average** |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Qwen3 F16 | 🟢 90 % | 🟡 75 % | 🟡 64 % | 🟡 73 % | **76 %** |
+| Qwen3 Q8_0 | 🟢 80 % | 🟠 53 % | 🟢 80 % | 🟠 55 % | **67 %** |
+| Qwen3 Q4_1 | 🟢 80 % | 🟠 50 % | 🔴 36 % | 🟡 74 % | **60 %** |
+| Qwen3 Q5_1 | 🟡 77 % | 🟠 48 % | 🔴 36 % | 🟡 79 % | **60 %** |
+| Qwen3 Q5_0 | 🟡 78 % | 🟡 61 % | 🔴 38 % | 🟠 48 % | **56 %** |
+| Qwen3 Q4_0 | 🟢 81 % | 🟡 64 % | 🟠 40 % | 🔴 38 % | **56 %** |
+| Qwen3 Q5_K_M | 🟡 77 % | 🟠 55 % | 🟠 45 % | 🔴 36 % | **53 %** |
+| Qwen3 Q6_K | 🟡 79 % | 🟡 70 % | 🔴 35 % | 🔴 27 % | **53 %** |
+| Qwen3 Q4_K_M | 🟡 77 % | 🟠 56 % | 🟠 50 % | 🔴 27 % | **53 %** |
+| Gemma 3 270M Q8_0 | 🟡 78 % | 🔴 13 % | 🟢 81 % | 🔴 37 % | **52 %** |
+| Qwen3 Q3_K_M | 🟡 79 % | 🟡 63 % | 🔴 29 % | 🔴 37 % | **52 %** |
+| Qwen3 Q2_K | 🟡 74 % | 🟡 64 % | 🔴 27 % | 🔴 37 % | **51 %** |
+| **Mean** | **79 %** | **56 %** | **47 %** | **47 %** | **57 %** |
+
 ### Correctness
 
 - **CPU vs GPU:** FortInfer's greedy output is byte-identical on CPU and GPU
