@@ -75,13 +75,15 @@ add_library(fortinfer_lib STATIC
   src/fortinfer_types.f90
   src/fortinfer_os.F90
   src/fortinfer_math.f90
+  src/fortinfer_lora.f90
   src/fortinfer_loader.f90
   src/fortinfer_tokenizer.f90
   ${FI_PTX_F90}
   src/fortinfer_cuda.F90
   src/fortinfer_transformer.f90
   src/fortinfer_sampler.f90
-  src/fortinfer_capi.f90)
+  src/fortinfer_capi.f90
+  src/fortinfer_finetune.f90)
 set_target_properties(fortinfer_lib PROPERTIES
   OUTPUT_NAME fortinfer
   Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod)

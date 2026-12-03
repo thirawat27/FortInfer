@@ -12,6 +12,7 @@
 module fortinfer_transformer
   use fortinfer_types
   use fortinfer_math
+  use fortinfer_lora, only: lora_add, lora_add_vec
   use fortinfer_cuda, only: gpu_model_t, gpu_layer_forward, gpu_output, gpu_upload_vec, gpu_download_vec, &
                             gpu_upload_mat, gpu_column, gpu_kv_shift, gpu_decode
   !$ use omp_lib, only: omp_get_thread_num, omp_get_num_threads, omp_get_max_threads
@@ -129,6 +130,8 @@ contains
         call matvec_part(lw%wv, s%xb, s%v, tid, nt)
         call team_barrier(nt)
         if (tid == 0) then
+          call lora_add_vec(l, 1, s%xb, s%q)       ! no-op without an adapter
+          call lora_add_vec(l, 2, s%xb, s%v)
           if (cfg%has_qkv_bias) then
             s%q = s%q + lw%bq
             s%k = s%k + lw%bk
@@ -260,6 +263,8 @@ contains
         call matmul_w(lw%wq, xb, b%q(:, 1:n))
         call matmul_w(lw%wk, xb, b%k(:, 1:n))
         call matmul_w(lw%wv, xb, b%v(:, 1:n))
+        call lora_add(l, 1, xb, b%q(:, 1:n))         ! no-op without an adapter
+        call lora_add(l, 2, xb, b%v(:, 1:n))
         ! per token: bias, QK-norm, RoPE, cache store (independent cache slots)
         !$omp parallel do default(shared) private(t, pos)
         do t = 1, n

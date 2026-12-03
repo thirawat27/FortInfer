@@ -62,10 +62,10 @@ ifeq ($(UNAME_S),Linux)
   LDLIBS := -ldl -lm
 endif
 
-SRCS := src/fortinfer_types.f90 src/fortinfer_os.F90 src/fortinfer_math.f90 \
+SRCS := src/fortinfer_types.f90 src/fortinfer_os.F90 src/fortinfer_math.f90 src/fortinfer_lora.f90 \
         src/fortinfer_loader.f90 src/fortinfer_tokenizer.f90 src/fortinfer_cuda_ptx.f90 \
         src/fortinfer_cuda.F90 src/fortinfer_transformer.f90 src/fortinfer_sampler.f90 \
-        src/fortinfer_capi.f90
+        src/fortinfer_capi.f90 src/fortinfer_finetune.f90
 OBJS := $(foreach s,$(SRCS),$(OUT)/$(notdir $(basename $(s))).o)
 
 .PHONY: all release debug test check ptx install uninstall clean
@@ -81,12 +81,14 @@ $(OUT):
 $(OUT)/fortinfer_types.o:       src/fortinfer_types.f90 | $(OUT)
 $(OUT)/fortinfer_os.o:          src/fortinfer_os.F90 $(OUT)/fortinfer_types.o
 $(OUT)/fortinfer_math.o:        src/fortinfer_math.f90 $(OUT)/fortinfer_os.o
-$(OUT)/fortinfer_loader.o:      src/fortinfer_loader.f90 $(OUT)/fortinfer_math.o
+$(OUT)/fortinfer_lora.o:        src/fortinfer_lora.f90 $(OUT)/fortinfer_math.o
+$(OUT)/fortinfer_loader.o:      src/fortinfer_loader.f90 $(OUT)/fortinfer_lora.o
 $(OUT)/fortinfer_tokenizer.o:   src/fortinfer_tokenizer.f90 $(OUT)/fortinfer_loader.o
 $(OUT)/fortinfer_cuda.o:        src/fortinfer_cuda.F90 $(OUT)/fortinfer_tokenizer.o $(OUT)/fortinfer_cuda_ptx.o
 $(OUT)/fortinfer_transformer.o: src/fortinfer_transformer.f90 $(OUT)/fortinfer_cuda.o
 $(OUT)/fortinfer_sampler.o:     src/fortinfer_sampler.f90 $(OUT)/fortinfer_transformer.o
 $(OUT)/fortinfer_capi.o:        src/fortinfer_capi.f90 $(OUT)/fortinfer_sampler.o
+$(OUT)/fortinfer_finetune.o:    src/fortinfer_finetune.f90 $(OUT)/fortinfer_capi.o
 
 # ~1 MB of string literals: no optimisation needed
 $(OUT)/fortinfer_cuda_ptx.o: src/fortinfer_cuda_ptx.f90 | $(OUT)

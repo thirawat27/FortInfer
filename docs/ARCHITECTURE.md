@@ -31,15 +31,19 @@ graph LR
   tr[fortinfer_transformer]
   smp[fortinfer_sampler]
   capi[fortinfer_capi<br/>engine_t + bind C]
+  lora[fortinfer_lora<br/>adapter + seeded noise]
+  ft[fortinfer_finetune<br/>forward-only SPSA]
   main[app/main.f90]
   types --> math --> loader --> tok
   types --> cuda
   ptx --> cuda
   math --> tr
+  math --> lora --> tr
   cuda --> tr
   tr --> capi
   tok --> capi
   smp --> capi
+  capi --> ft --> main
   capi --> main
   os --> main
 ```
@@ -53,6 +57,8 @@ graph LR
 | `fortinfer_cuda.F90` | Loads `nvcuda.dll`/`libcuda.so.1` at run time, JITs embedded PTX, uploads layers, launches kernels |
 | `gpu/kernels.cu` → `fortinfer_cuda_ptx.f90` | GPU kernels (source) → two PTX images (`compute_61`: dp4a; `compute_80`: + tensor cores) embedded as heap-allocated Fortran strings by `tools/embed_ptx.f90` (≈40 long continued literals each; compiles in <1 s at `-O0`). The backend reads the compute capability (`cuDeviceGetAttribute` 75/76) and JITs the sm_80 image on major ≥ 8 |
 | `fortinfer_transformer` | `forward` (one token) and `forward_batch` (prompt chunk of `--batch` tokens, mat-mul instead of mat-vec): CPU layers `1..k`, GPU layers `k+1..L`, output head on GPU when fully offloaded |
+| `fortinfer_lora` | LoRA adapter on q/v (`theta` = Aq, Bq, Av, Bv of every layer, flat), CPU apply (`lora_add`), counter-based Gaussian `lora_noise(seed, i)`, replay-log save/load |
+| `fortinfer_finetune` | Forward-only fine-tuning: data file → token examples, SPSA loop (2 forward passes per example per step), checkpoint/rollback by log prefix, GPU sync of the adapter (`gpu_lora_set`) and GPU loss (`gpu_seq_nll`, kernel `fi_nll`) |
 | `fortinfer_capi` | `engine_t`; C ABI `fortinfer_create(path, max_seq, n_gpu_layers)` / `generate` / `destroy` |
 | `fortinfer_os.F90` | Windows: UTF-16 command line → UTF-8 (Thai/CJK prompts) |
 
@@ -126,6 +132,36 @@ graph LR
     records a CUDA event before and after every launch; per-kernel GPU time is
     printed after the prompt and after generation (includes ~7 µs of WDDM launch
     overhead per kernel on Windows).
+
+16. **CPU decode with int8 activations.** Like llama.cpp's q8_0/q8_1 path, the
+    CPU mat-vecs quantize x to int8 per 32 values (scale dx, block sum sx) and
+    multiply integers. Each (sub-)block is one int32 reduction loop, which
+    gfortran 16 vectorizes with `-march=native`, scaled once by the block's
+    FP32 factor. Offsets and mins (Q4_0's −8, Q4_1/K-quant mins) use sx.
+    - Kernels exist and are unit-tested for all ten quantized types.
+    - They are used only where they measured faster than the FP32 kernels on
+      Zen 4: Q4_0, Q4_1, Q8_0, Q2_K (`use_int8`).
+    - Q5_0/Q5_1 and Q3_K–Q6_K were 5–30 % slower per mat-vec, so they stay
+      on FP32. Closing that needs llama.cpp's per-256 activation scale
+      (q8_K) or hand-written intrinsics.
+    - A first version kept an FP32 accumulator per lane (`av(16)`). It ran
+      3–4× slower than FP32 in the engine: the array stayed in memory.
+    - `--no-mmq` turns the int8 path off.
+17. **Forward-only fine-tuning (docs/FINETUNE.md).** LoRA on q and v, trained
+    by SPSA (MeZO) on the quantized model: two forward passes per step, no
+    activations kept, no optimizer state, no dequantized weights. The LoRA
+    term is added after the q/v projections in both backends (CPU
+    `lora_add`, GPU `g_lora` = two FP32 mat-muls + add), so training and
+    generation share one code path. With full offload the loss is computed on
+    the GPU (`fi_nll`: log-sum-exp per column), one float per token to the host.
+18. **Adapters as replay logs.** The direction z of step k is regenerated from
+    its seed (`lora_noise(seed, i)`: 32-bit hash with multipliers < 2^31 so
+    the int64 arithmetic never overflows, then Box-Muller), so an adapter is
+    the init seed plus one (seed, coefficient) line per step. Consequences:
+    checkpoints and rollback are prefixes of the log (the trainer rolls back
+    and halves lr when the loss climbs, and keeps the best prefix); momentum
+    still yields a seed log (coefficients in closed form); only B is trained
+    by default, because with B = 0 the A directions carry no gradient.
 
 ## Every quant type: FortInfer vs llama.cpp (2026-12-03, afternoon round)
 Full tables, raw runs, method and reproduction steps: [BENCHMARKS.md](BENCHMARKS.md).

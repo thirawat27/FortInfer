@@ -161,14 +161,54 @@ the int8 tensor-core mat-mul, an f16/bf16 tensor-core mat-mul (F16: 616 →
 9,493) and a default prefill batch of 512 instead of 64 raised the prompt
 speed 2–15× from 2026-12-02 to the morning of 2026-12-03.
 
+## CPU decode with int8 activations (2026-12-03, afternoon)
+
+Same machine and settings as the CPU-only table above: 252-token prompt, 64
+decode tokens, `-ngl 0`. llama.cpp ran with `-dev none -t 12`. FortInfer
+values are the median of 3 runs. The two runs were back to back.
+
+| Model | FI decode, int8 path | FI decode, FP32 (`--no-mmq`) | llama.cpp decode | int8 vs llama.cpp |
+|---|---:|---:|---:|---:|
+| Qwen3 Q8_0 | 56.2 | 56.3 | 52.8 | **106 %** |
+| Qwen3 Q4_0 | 57.7 | 42.9 | 106.2 | 54 % |
+| Qwen3 Q4_1 | 43.3 | 40.4 | 101.7 | 43 % |
+| Qwen3 Q2_K | 42.1 | 38.4 | 94.0 | 45 % |
+| Qwen3 Q5_0 † | 29.6 | 32.2 | 83.7 | 35 % |
+| Qwen3 Q5_1 † | 24.5 | 34.1 | 91.1 | 27–37 % |
+| Qwen3 Q3_K_M † | 39.3 | 38.5 | 117.7 | 33 % |
+| Qwen3 Q4_K_M † | 46.1 | 50.1 | 107.8 | 43–46 % |
+| Qwen3 Q5_K_M † | 41.5 | 42.9 | 96.2 | 43–45 % |
+| Qwen3 Q6_K † | 33.5 | 34.2 | 78.9 | 43 % |
+| Qwen3 F16 † | 34.2 | 28.6 | 36.6 | 78–93 % |
+| Gemma 3 270M Q8_0 | 125.1 | 126.0 | 140.0 | 89 % |
+
+† runs the FP32 kernels in both columns, so the difference between the two
+FortInfer columns is noise. Single runs spread by ±20 % (for example
+Q5_1: 21.5 / 24.5 / 30.5).
+
+Per mat-vec (3072 × 1024, one thread), int8 against FP32:
+
+| Q4_0 | Q4_1 | Q8_0 | Q2_K | Q5_0 | Q4_K | Q5_K | Q6_K | Q3_K |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1.33–1.71× | 1.55–1.64× | 1.06–1.17× | 1.15–1.19× | 0.72× | 0.55–0.63× | 0.74–0.86× | 0.83–0.90× | 0.74–0.80× |
+
+So `use_int8` turns int8 on only for Q4_0, Q4_1, Q8_0 and Q2_K. The kernels
+for the other types are kept and unit-tested (`set_cpu_int8(.true.,
+all=.true.)`).
+
+Greedy text with the int8 path is the same as with FP32 on the tested
+prompt (64 greedy tokens on Q4_0, Q4_1, Q8_0 and Q2_K). It is not
+bit-identical, so byte-for-byte CPU/GPU comparisons use `--no-mmq`.
+
 ## Where the remaining gap is
 
-- **CPU decode (30–52 % for the K-quants and Q4_0/Q5_x).** FortInfer keeps
-  activations in FP32 and relies on gfortran's auto-vectorisation. llama.cpp
-  quantizes activations to int8 and uses hand-written AVX2/AVX-512 VNNI
-  integer dot products. An int8-activation kernel was tried and was slower
-  with gfortran, which does not emit VNNI dot products. Closing this needs a
-  small C/intrinsics kernel or Fortran that maps onto `vpdpbusd`.
+- **CPU decode for the K-quants and Q5_x (33–46 %), Q4_0/Q4_1 (43–54 %).**
+  The int8 kernels for Q4_0/Q4_1/Q8_0/Q2_K beat the FP32 ones and bring Q8_0
+  level with llama.cpp. The int8 kernels for K-quants and Q5_x are slower
+  than FP32 with gfortran's auto-vectorisation. llama.cpp uses one
+  activation scale per 256 values (q8_K) and hand-written AVX2/AVX-512 VNNI
+  intrinsics, so the whole super-block stays in integers. Next steps: a
+  q8_K-style activation, or a small C kernel with intrinsics.
 - **CPU prompt for Q4_K/Q6_K (35–46 %).** The GEMM micro-kernel dequantizes
   to FP32 first; llama.cpp stays in int8.
 - **GPU prompt for Q4_1/Q5_1/Q8_0 (46–55 %).** One fixed 64×64 int8 MMQ tile,

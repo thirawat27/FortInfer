@@ -20,12 +20,19 @@ module fortinfer_math
   public :: matvec, matvec_f32, matvec_q, matvec_q8_0, matvec_q4_k, matvec_q6_k
   public :: rmsnorm, rmsnorm_heads, softmax, silu, swiglu, geglu
   public :: rope_apply, attention_gqa, attention_gqa_heads, argmax
-  public :: matvec_part, team_range, team_barrier
+  public :: matvec_part, team_range, team_barrier, set_cpu_int8, quantize_x8
 
   integer, parameter :: qk_max = 256   !< largest GGML block (K-quants)
 
   !> State of `team_barrier` (shared by the threads of one parallel region).
   integer :: team_count = 0, team_gen = 0
+  !> CPU mat-vecs quantize the activation to int8 per 32 values (like
+  !> llama.cpp's q8_0) and use integer dot products (AVX-512 VNNI / vpmaddwd
+  !> with -march=native) for the types where that measured faster than the
+  !> FP32 kernels on Zen 4: Q4_0, Q4_1, Q8_0, Q2_K (`use_int8`).  The int8
+  !> kernels for Q5_0/Q5_1/Q3_K..Q6_K exist and are tested, but were 5-30 %
+  !> slower, so those types stay on FP32.
+  logical :: cpu_int8 = .true., cpu_int8_all = .false.
 
 contains
 
@@ -399,6 +406,10 @@ contains
     real(sp), allocatable :: xs(:)
     integer :: k, tid, nt, chunk, j0, j1
 
+    if (use_int8(w)) then
+      call matvec_i8(w, x, y)
+      return
+    end if
     if (any(w%gtype == [ggml_q4_k, ggml_q5_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
       allocate(xs(w%n_in / 32))
       do k = 1, size(xs)
@@ -469,6 +480,10 @@ contains
 
     call team_range(w%n_out, tid, nt, j0, j1)
     if (j0 > j1) return
+    if (use_int8(w)) then
+      call matvec_part_i8(w, x, y, j0, j1)
+      return
+    end if
     if (any(w%gtype == [ggml_q4_k, ggml_q5_k, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])) then
       do k = 1, size(xs)
         xs(k) = sum(x((k - 1) * 32 + 1:k * 32))
@@ -882,6 +897,401 @@ contains
       y(j) = sum(av)
     end do
   end subroutine matvec_q3_k
+
+  ! ------------------------------------------- int8-activation mat-vecs ----
+
+  !> on: int8 activations for the types where they are faster; all: for every
+  !> type that has an int8 kernel (used by the unit tests).
+  subroutine set_cpu_int8(on, all)
+    logical, intent(in) :: on
+    logical, intent(in), optional :: all
+    cpu_int8 = on
+    cpu_int8_all = .false.
+    if (present(all)) cpu_int8_all = all
+  end subroutine set_cpu_int8
+
+  pure logical function use_int8(w)
+    type(qmatrix_t), intent(in) :: w
+    use_int8 = .false.
+    if (.not. cpu_int8 .or. mod(w%n_in, 32) /= 0) return
+    if (cpu_int8_all) then
+      use_int8 = any(w%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, ggml_q8_0]) .or. &
+                 (mod(w%n_in, 256) == 0 .and. any(w%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q2_k, ggml_q3_k]))
+    else
+      use_int8 = any(w%gtype == [ggml_q4_0, ggml_q4_1, ggml_q8_0]) .or. &
+                 (mod(w%n_in, 256) == 0 .and. w%gtype == ggml_q2_k)
+    end if
+  end function use_int8
+
+  !> x -> int8 per 32 values: x ~ dx(b) * xq, sx(b) = dx(b) * sum(xq of block b).
+  pure subroutine quantize_x8(x, xq, dx, sx)
+    real(sp),    intent(in)  :: x(:)
+    integer(i8), intent(out) :: xq(:)
+    real(sp),    intent(out) :: dx(:), sx(:)
+    integer  :: b, l, o, s
+    real(sp) :: amax, d, id
+    do b = 1, size(x) / 32
+      o = (b - 1) * 32
+      amax = 0
+      do l = 1, 32
+        amax = max(amax, abs(x(o + l)))
+      end do
+      d = amax / 127.0_sp
+      id = 0
+      if (d > 0) id = 1.0_sp / d
+      s = 0
+      do l = 1, 32
+        xq(o + l) = int(nint(x(o + l) * id), i8)
+        s = s + int(xq(o + l))
+      end do
+      dx(b) = d
+      sx(b) = d * real(s, sp)
+    end do
+  end subroutine quantize_x8
+
+  subroutine matvec_i8(w, x, y)
+    type(qmatrix_t), intent(in)  :: w
+    real(sp),        intent(in)  :: x(:)
+    real(sp),        intent(out) :: y(:)
+    integer(i8), allocatable :: xq(:)
+    real(sp),    allocatable :: dx(:), sx(:)
+    integer :: tid, nt, j0, j1
+    allocate(xq(w%n_in), dx(w%n_in / 32), sx(w%n_in / 32))
+    call quantize_x8(x, xq, dx, sx)
+    !$omp parallel default(none) shared(w, xq, dx, sx, y) private(tid, nt, j0, j1)
+    tid = 0; nt = 1
+    !$ tid = omp_get_thread_num(); nt = omp_get_num_threads()
+    call team_range(w%n_out, tid, nt, j0, j1)
+    if (j0 <= j1) call matvec_rows_i8(w, xq, dx, sx, j0, j1, y(j0:j1))
+    !$omp end parallel
+  end subroutine matvec_i8
+
+  !> Team share j0..j1; each thread quantizes x itself (n_in values: cheaper
+  !> than a barrier).
+  subroutine matvec_part_i8(w, x, y, j0, j1)
+    type(qmatrix_t), intent(in)    :: w
+    real(sp),        intent(in)    :: x(:)
+    real(sp),        intent(inout) :: y(:)
+    integer,         intent(in)    :: j0, j1
+    integer(i8) :: xq(w%n_in)
+    real(sp)    :: dx(w%n_in / 32), sx(w%n_in / 32)
+    call quantize_x8(x, xq, dx, sx)
+    call matvec_rows_i8(w, xq, dx, sx, j0, j1, y(j0:j1))
+  end subroutine matvec_part_i8
+
+  pure subroutine matvec_rows_i8(w, xq, dx, sx, j0, j1, y)
+    type(qmatrix_t), intent(in)  :: w
+    integer(i8),     intent(in)  :: xq(:)
+    real(sp),        intent(in)  :: dx(:), sx(:)
+    integer,         intent(in)  :: j0, j1
+    real(sp),        intent(out) :: y(:)
+    select case (w%gtype)
+    case (ggml_q8_0)
+      call mv8_q8_0(w%q(:, j0:j1), w%n_in, xq, dx, y)
+    case (ggml_q4_0)
+      call mv8_q4x(w%q(:, j0:j1), w%n_in, 18, 2, 8, .false., xq, dx, sx, y)
+    case (ggml_q4_1)
+      call mv8_q4x(w%q(:, j0:j1), w%n_in, 20, 4, 0, .true., xq, dx, sx, y)
+    case (ggml_q5_0)
+      call mv8_q5x(w%q(:, j0:j1), w%n_in, 22, 2, 16, .false., xq, dx, sx, y)
+    case (ggml_q5_1)
+      call mv8_q5x(w%q(:, j0:j1), w%n_in, 24, 4, 0, .true., xq, dx, sx, y)
+    case (ggml_q4_k)
+      call mv8_qk45(w%q(:, j0:j1), w%n_in, .false., xq, dx, sx, y)
+    case (ggml_q5_k)
+      call mv8_qk45(w%q(:, j0:j1), w%n_in, .true., xq, dx, sx, y)
+    case (ggml_q6_k)
+      call mv8_q6_k(w%q(:, j0:j1), w%n_in, xq, dx, y)
+    case (ggml_q3_k)
+      call mv8_q3_k(w%q(:, j0:j1), w%n_in, xq, dx, y)
+    case (ggml_q2_k)
+      call mv8_q2_k(w%q(:, j0:j1), w%n_in, xq, dx, y)
+    end select
+  end subroutine matvec_rows_i8
+
+  ! Each kernel sums the integer products of one (sub-)block in an int32
+  ! reduction (the loop GCC turns into vpdpbusd / vpmaddwd + vpaddd), then
+  ! scales that one integer by the block's FP32 factor.  A per-lane FP32
+  ! accumulator array instead stays in memory and runs ~4x slower.
+
+  !> Q8_0 x int8: sum_b d_w(b) dx(b) sum_l q_l xq_l.
+  pure subroutine mv8_q8_0(q, n_in, xq, dx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: dx(:)
+    real(sp),    intent(out) :: y(:)
+    integer  :: j, b, l, o, xo, nb, is
+    real(sp) :: acc
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, is, acc) shared(q, xq, dx, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 34; xo = b * 32
+        is = 0
+        do l = 1, 32
+          is = is + int(q(o + 2 + l, j), i32) * int(xq(xo + l), i32)
+        end do
+        acc = acc + f16_bytes(q(o + 1, j), q(o + 2, j)) * dx(b + 1) * real(is, sp)
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q8_0
+
+  !> Q4_0 / Q4_1 x int8: w = d (q - off) + m  ->  d dx sum(q xq) + (m - d off) sx.
+  pure subroutine mv8_q4x(q, n_in, bb, qo, off, has_m, xq, dx, sx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in, bb, qo, off
+    logical,     intent(in)  :: has_m
+    real(sp),    intent(in)  :: dx(:), sx(:)
+    real(sp),    intent(out) :: y(:)
+    integer  :: j, b, l, o, xo, nb, is
+    real(sp) :: d, m, acc
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, is, d, m, acc) &
+        shared(q, xq, dx, sx, y, nb, bb, qo, off, has_m)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * bb; xo = b * 32
+        d = f16_bytes(q(o + 1, j), q(o + 2, j))
+        m = 0.0_sp
+        if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
+        is = 0
+        do l = 1, 16
+          is = is + int(iand(q(o + qo + l, j), 15_i8), i32) * int(xq(xo + l), i32) &
+                  + int(iand(ishft(q(o + qo + l, j), -4), 15_i8), i32) * int(xq(xo + 16 + l), i32)
+        end do
+        acc = acc + d * dx(b + 1) * real(is, sp) + (m - d * real(off, sp)) * sx(b + 1)
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q4x
+
+  !> Q5_0 / Q5_1 x int8: the fifth bit (from the 32-bit qh word) adds 16.
+  pure subroutine mv8_q5x(q, n_in, bb, qo, off, has_m, xq, dx, sx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in, bb, qo, off
+    logical,     intent(in)  :: has_m
+    real(sp),    intent(in)  :: dx(:), sx(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, l, o, xo, nb, is
+    integer(i32) :: qh, qb
+    real(sp)     :: d, m, acc
+    nb = n_in / 32
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, is, qh, qb, d, m, acc) &
+        shared(q, xq, dx, sx, y, nb, bb, qo, off, has_m)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * bb; xo = b * 32
+        d = f16_bytes(q(o + 1, j), q(o + 2, j))
+        m = 0.0_sp
+        if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
+        qh = ior(ior(iand(int(q(o + qo + 1, j), i32), 255_i32), ishft(iand(int(q(o + qo + 2, j), i32), 255_i32), 8)), &
+                 ior(ishft(iand(int(q(o + qo + 3, j), i32), 255_i32), 16), ishft(int(q(o + qo + 4, j), i32), 24)))
+        is = 0
+        do l = 1, 16                                      ! bit l-1 (l+15) of qh adds 16 to weight l (l+16)
+          qb = iand(int(q(o + qo + 4 + l, j), i32), 255_i32)
+          is = is + (iand(qb, 15_i32) + merge(16_i32, 0_i32, btest(qh, l - 1))) * int(xq(xo + l), i32) &
+                  + (ishft(qb, -4) + merge(16_i32, 0_i32, btest(qh, l + 15))) * int(xq(xo + 16 + l), i32)
+        end do
+        acc = acc + d * dx(b + 1) * real(is, sp) + (m - d * real(off, sp)) * sx(b + 1)
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q5x
+
+  !> 6-bit scale and min of sub-block k (0..7) of a Q4_K / Q5_K super-block
+  !> whose 12 scale bytes start at column offset so.
+  pure subroutine k4_scale_min(q, so, k, sc, mn)
+    integer(i8), intent(in)  :: q(:)
+    integer,     intent(in)  :: so, k
+    integer(i32), intent(out) :: sc, mn
+    integer(i32) :: a, c
+    if (k < 4) then
+      sc = iand(u8(q(so + 1 + k)), 63_i32)
+      mn = iand(u8(q(so + 5 + k)), 63_i32)
+    else
+      a = u8(q(so + 5 + k))
+      c = u8(q(so + 1 + k - 4))
+      sc = ior(iand(a, 15_i32), ishft(ishft(c, -6), 4))
+      mn = ior(ishft(a, -4), ishft(ishft(u8(q(so + 1 + k)), -6), 4))
+    end if
+  end subroutine k4_scale_min
+
+  !> Q4_K / Q5_K x int8.  Each 64-weight chunk n holds sub-blocks 2n (low
+  !> nibbles) and 2n+1 (high nibbles), one 32-value activation block each.
+  pure subroutine mv8_qk45(q, n_in, five, xq, dx, sx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in
+    logical,     intent(in)  :: five
+    real(sp),    intent(in)  :: dx(:), sx(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, l, o, xo, nb, g, bb, qo, s1, s2
+    integer(i32) :: sc1, mn1, sc2, mn2, a, h
+    real(sp)     :: d, dmin, acc
+    nb = n_in / 256
+    bb = merge(176, 144, five); qo = merge(48, 16, five)
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, l, o, xo, g, s1, s2, sc1, mn1, sc2, mn2, a, h, d, dmin, acc) &
+        shared(q, xq, dx, sx, y, nb, bb, qo, five)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * bb
+        d    = f16_bytes(q(o + 1, j), q(o + 2, j))
+        dmin = f16_bytes(q(o + 3, j), q(o + 4, j))
+        do n = 0, 3
+          call k4_scale_min(q(:, j), o + 4, 2 * n,     sc1, mn1)
+          call k4_scale_min(q(:, j), o + 4, 2 * n + 1, sc2, mn2)
+          xo = b * 256 + n * 64
+          g  = b * 8 + 2 * n + 1
+          s1 = 0; s2 = 0
+          if (five) then
+            do l = 1, 32
+              a = u8(q(o + qo + n * 32 + l, j)); h = u8(q(o + 16 + l, j))
+              s1 = s1 + ior(iand(a, 15_i32), ishft(iand(ishft(h, -2 * n), 1_i32), 4)) * int(xq(xo + l), i32)
+              s2 = s2 + ior(ishft(a, -4), ishft(iand(ishft(h, -2 * n - 1), 1_i32), 4)) * int(xq(xo + 32 + l), i32)
+            end do
+          else
+            do l = 1, 32
+              a = u8(q(o + qo + n * 32 + l, j))
+              s1 = s1 + iand(a, 15_i32) * int(xq(xo + l), i32)
+              s2 = s2 + ishft(a, -4) * int(xq(xo + 32 + l), i32)
+            end do
+          end if
+          acc = acc + d * (real(sc1, sp) * dx(g) * real(s1, sp) + real(sc2, sp) * dx(g + 1) * real(s2, sp)) &
+                    - dmin * (real(mn1, sp) * sx(g) + real(mn2, sp) * sx(g + 1))
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_qk45
+
+  !> Q6_K x int8: 16-weight sub-blocks with int8 scales; four planes (k) per
+  !> 32-weight step, each plane one 32-value activation block.
+  pure subroutine mv8_q6_k(q, n_in, xq, dx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: dx(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, l, o, xo, nb, hf, qlo, qho, sco, ll, k
+    integer(i32) :: a, c, h, s(4)
+    real(sp)     :: d, acc
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, l, o, xo, hf, qlo, qho, sco, ll, k, a, c, h, s, d, acc) shared(q, xq, dx, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 210
+        d = f16_bytes(q(o + 209, j), q(o + 210, j))
+        do n = 0, 1
+          qlo = o + n * 64; qho = o + 128 + n * 32; sco = o + 192 + n * 8
+          xo  = b * 256 + n * 128
+          do hf = 0, 1                                    ! weights 16 hf + 1 .. 16 hf + 16 of each plane
+            s = 0
+            do l = 1, 16
+              ll = hf * 16 + l
+              a = u8(q(qlo + ll, j)); c = u8(q(qlo + ll + 32, j)); h = u8(q(qho + ll, j))
+              s(1) = s(1) + (ior(iand(a, 15_i32), ishft(iand(h, 3_i32), 4)) - 32) * int(xq(xo + ll), i32)
+              s(2) = s(2) + (ior(iand(c, 15_i32), ishft(iand(ishft(h, -2), 3_i32), 4)) - 32) * int(xq(xo + ll + 32), i32)
+              s(3) = s(3) + (ior(ishft(a, -4), ishft(iand(ishft(h, -4), 3_i32), 4)) - 32) * int(xq(xo + ll + 64), i32)
+              s(4) = s(4) + (ior(ishft(c, -4), ishft(iand(ishft(h, -6), 3_i32), 4)) - 32) * int(xq(xo + ll + 96), i32)
+            end do
+            do k = 1, 4                                   ! plane k: x offset 32 (k-1), scale per 16
+              acc = acc + d * real(q(sco + hf + 2 * k - 1, j), sp) * dx(xo / 32 + k) * real(s(k), sp)
+            end do
+          end do
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q6_k
+
+  !> Q2_K x int8: w = d sc q - dmin m per 16-weight sub-block (q = 0..3); the
+  !> min term uses per-16 activation sums.
+  pure subroutine mv8_q2_k(q, n_in, xq, dx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: dx(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, jj, pp, l, o, xo, nb, sc, qo, k, sh, is
+    real(sp)     :: d, dmin, acc, s16(n_in / 16)
+    nb = n_in / 256
+    do k = 1, n_in / 16
+      s16(k) = dx((k - 1) / 2 + 1) * real(sum(int(xq((k - 1) * 16 + 1:k * 16), i32)), sp)
+    end do
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, jj, pp, l, o, xo, sc, qo, sh, is, d, dmin, acc) shared(q, xq, dx, s16, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 84
+        d    = f16_bytes(q(o + 81, j), q(o + 82, j))
+        dmin = f16_bytes(q(o + 83, j), q(o + 84, j))
+        do n = 0, 1
+          do jj = 0, 3
+            sh = -2 * jj
+            do pp = 0, 1
+              sc = u8(q(o + 1 + 8 * n + 2 * jj + pp, j))
+              xo = b * 256 + n * 128 + 32 * jj + 16 * pp
+              qo = o + 16 + 32 * n + 16 * pp
+              is = 0
+              do l = 1, 16
+                is = is + iand(ishft(u8(q(qo + l, j)), sh), 3_i32) * int(xq(xo + l), i32)
+              end do
+              acc = acc + d * real(iand(sc, 15_i32), sp) * dx(xo / 32 + 1) * real(is, sp) &
+                        - dmin * real(ishft(sc, -4), sp) * s16(xo / 16 + 1)
+            end do
+          end do
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q2_k
+
+  !> Q3_K x int8: w = d (sc - 32) (q + 4 hbit - 4) per 16-weight sub-block;
+  !> four planes (jj) per 16-weight step.
+  pure subroutine mv8_q3_k(q, n_in, xq, dx, y)
+    integer(i8), intent(in)  :: q(:,:), xq(:)
+    integer,     intent(in)  :: n_in
+    real(sp),    intent(in)  :: dx(:)
+    real(sp),    intent(out) :: y(:)
+    integer      :: j, b, n, jj, pp, l, o, xo, nb, is, lo4, hi2, qo, ho
+    integer(i32) :: q1, h1, s(0:3)
+    real(sp)     :: d, acc
+    nb = n_in / 256
+    do concurrent (j = 1:size(q, 2)) default(none) &
+        local(b, n, jj, pp, l, o, xo, is, lo4, hi2, qo, ho, q1, h1, s, d, acc) shared(q, xq, dx, y, nb)
+      acc = 0.0_sp
+      do b = 0, nb - 1
+        o = b * 110
+        d = f16_bytes(q(o + 109, j), q(o + 110, j))
+        do n = 0, 1
+          do pp = 0, 1
+            xo = b * 256 + n * 128 + 16 * pp
+            qo = o + 32 + 32 * n + 16 * pp
+            ho = o + 16 * pp
+            s = 0
+            do l = 1, 16
+              q1 = u8(q(qo + l, j)); h1 = ishft(u8(q(ho + l, j)), -4 * n)
+              s(0) = s(0) + (iand(q1, 3_i32) + 4 * iand(h1, 1_i32) - 4) * int(xq(xo + l), i32)
+              s(1) = s(1) + (iand(ishft(q1, -2), 3_i32) + 4 * iand(ishft(h1, -1), 1_i32) - 4) * int(xq(xo + 32 + l), i32)
+              s(2) = s(2) + (iand(ishft(q1, -4), 3_i32) + 4 * iand(ishft(h1, -2), 1_i32) - 4) * int(xq(xo + 64 + l), i32)
+              s(3) = s(3) + (iand(ishft(q1, -6), 3_i32) + 4 * iand(ishft(h1, -3), 1_i32) - 4) * int(xq(xo + 96 + l), i32)
+            end do
+            do jj = 0, 3
+              is = 8 * n + 2 * jj + pp
+              if (is < 8) then
+                lo4 = iand(u8(q(o + 97 + is, j)), 15_i32)
+              else
+                lo4 = ishft(u8(q(o + 89 + is, j)), -4)
+              end if
+              hi2 = iand(ishft(u8(q(o + 105 + iand(is, 3), j)), -2 * (is / 4)), 3_i32)
+              acc = acc + d * real(ior(lo4, ishft(hi2, 4)) - 32, sp) * dx((xo + 32 * jj) / 32 + 1) * real(s(jj), sp)
+            end do
+          end do
+        end do
+      end do
+      y(j) = acc
+    end do
+  end subroutine mv8_q3_k
 
   ! --------------------------------------------------- batched mat-mul -----
 

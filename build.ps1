@@ -55,13 +55,15 @@ $sources = @(
   'src/fortinfer_types.f90',
   'src/fortinfer_os.F90',
   'src/fortinfer_math.f90',
+  'src/fortinfer_lora.f90',
   'src/fortinfer_loader.f90',
   'src/fortinfer_tokenizer.f90',
   'src/fortinfer_cuda_ptx.f90',
   'src/fortinfer_cuda.F90',
   'src/fortinfer_transformer.f90',
   'src/fortinfer_sampler.f90',
-  'src/fortinfer_capi.f90'
+  'src/fortinfer_capi.f90',
+  'src/fortinfer_finetune.f90'
 )
 $objs = @()
 foreach ($s in $sources) {

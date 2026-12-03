@@ -36,8 +36,8 @@ tensor-core kernels.
   quant types, the f16/bf16 tensor-core mat-mul covers F16/BF16, and
   FlashAttention-2-style prefill attention runs on tensor cores. Decode runs
   through a CUDA graph.
-- **Numerically honest.** Greedy output is byte-identical between the CPU and
-  GPU backends for almost every quant type. The tokenizers match llama.cpp on
+- **Numerically honest.** With `--no-mmq` (FP32 activations), greedy output is
+  byte-identical between the CPU and GPU backends for almost every quant type. The tokenizers match llama.cpp on
   602 of 602 reference tokenizations across 13 vocabularies.
 - **Readable.** About 5,000 lines of modern Fortran (`pure`/`elemental`
   procedures, `do concurrent`, column-major math that maps one-to-one onto
@@ -56,6 +56,7 @@ tensor-core kernels.
 | **CPU** | OpenMP, fused dequantize-and-dot kernels for every quant type, a persistent thread team with a spin barrier during decode |
 | **Tokenizers** | SentencePiece and byte-level BPE (Llama-3, Qwen2, DeepSeek, GPT-2, StarCoder, Falcon, … pre-tokenizers) |
 | **Chat** | ChatML, Llama-3, Llama-2/Mistral `[INST]`, Zephyr and Gemma templates; multi-turn mode that keeps the KV cache; llama.cpp-style context shift |
+| **Fine-tuning** | Forward-only LoRA training on the quantized model, CPU or GPU, in inference memory; adapters saved as replay logs (seed + coefficient per step, a few KB). See [docs/FINETUNE.md](docs/FINETUNE.md) |
 | **Embedding** | C API (`fortinfer_create` / `fortinfer_generate` / `fortinfer_destroy`) |
 
 ## Quick start
@@ -81,6 +82,22 @@ fortinfer -m model.gguf -p "Hello" -ngl 18
 
 Thai, CJK and other UTF-8 text works on the Windows command line as well:
 `fortinfer -m model.gguf -p "เขียนกลอนสั้นเกี่ยวกับฝน" --chat -ngl -1`.
+
+## Fine-tuning without back-propagation
+
+```powershell
+# facts.txt: one "question<TAB>answer" per line
+fortinfer -m Qwen3-0.6B-Q8_0.gguf -ngl -1 --chat --train facts.txt --steps 800 --lora-out facts.lora
+fortinfer -m Qwen3-0.6B-Q8_0.gguf -ngl -1 --chat --lora facts.lora -p "..."
+```
+
+FortInfer trains LoRA adapters with two forward passes per step (SPSA, as in
+MeZO), directly on the quantized GGUF and on the same int8 tensor-core kernels
+used for generation. Training needs no more memory than inference: Qwen3-0.6B
+Q8_0 trains in 0.68 GiB of VRAM. The random directions are regenerated from
+seeds, so the saved adapter is a replay log of a few KB, not a weight file.
+Checkpoints and rollback are prefixes of that log. Details, measurements and
+limits are in [docs/FINETUNE.md](docs/FINETUNE.md).
 
 ## Performance
 
@@ -163,9 +180,11 @@ store, residual-add + RMSNorm) and a warp-parallel decode attention kernel.
 
 All 12 models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). CPU prompt
 speed rose 47 % → 83 % of llama.cpp with a register-blocked GEMM micro-kernel
-and OpenMP over the per-token glue. CPU decode of the K-quants is the largest
-remaining gap: llama.cpp uses int8 activations with AVX-512 VNNI dot products,
-which gfortran does not generate.
+and OpenMP over the per-token glue. CPU decode now uses int8 activations for Q4_0, Q4_1, Q8_0
+and Q2_K: Q8_0 decode is at 106 % of llama.cpp and Q4_0 at 54 % (from 40 %).
+CPU decode of the K-quants and Q5_x (33–46 %) is the largest remaining gap:
+their int8 kernels were slower than FP32 with gfortran, see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Long context (Qwen3-0.6B Q8_0, GPU, fp16 KV)
 
@@ -325,7 +344,7 @@ fortinfer -m model.gguf [-p prompt] [options]
   -ngl, --gpu-layers N offload the last N layers to the GPU (-1 = all + output head)
   -b, --batch N        prompt tokens per prefill pass (default 512, 1 = off)
       --no-tc          no tensor cores: int8 prefill with dp4a, attention in FP32
-      --no-mmq         GPU prefill in FP32 instead of int8 (tensor cores / dp4a)
+      --no-mmq         FP32 activations instead of int8 (GPU prefill, CPU decode)
       --kv-f32         fp32 GPU KV cache (default fp16: half the VRAM)
       --no-graph       decode with direct kernel launches instead of a CUDA graph
   -s, --seed S         RNG seed
@@ -338,6 +357,14 @@ fortinfer -m model.gguf [-p prompt] [options]
       --info           print model hyper-parameters
       --tokenize       print prompt token ids and exit
       --no-bos         with --tokenize: no BOS, no special-token parsing
+fine-tuning (docs/FINETUNE.md):
+      --train FILE     train a LoRA adapter ("prompt<TAB>answer" per line)
+      --steps N        training steps (default 300); --lr X (2e-4), --eps X (1e-3)
+      --train-batch N  examples per step (4); --train-len N tokens per example (256)
+      --lora-rank R    adapter rank (8), --lora-alpha A (16), --train-a, --momentum B
+      --eval-every N   loss check / checkpoint / rollback every N steps (50)
+      --lora-out FILE  save the adapter (default adapter.lora)
+      --lora FILE      apply a saved adapter
 ```
 
 Generated text goes to stdout. The `[backend]`, `[prompt]` and `[decode]`
@@ -378,7 +405,8 @@ installer/fortinfer.iss       Windows installer (Inno Setup)
   supported yet.
 - **Quantization:** IQ* types are not supported.
 - **Speed:** GPU prefill is at 46–80 % of llama.cpp and CPU decode at
-  30–100 % (K-quants weakest: no int8/VNNI activation path on the CPU yet).
+  27–106 % (K-quants and Q5_x weakest: their int8 kernels were slower than
+  FP32 with gfortran).
   Closing these gaps is the main focus.
 - **RoPE:** YaRN and LongRoPE scaling are not implemented (linear scaling is).
 - **Context shift** forgets the dropped tokens; there is no summarisation.

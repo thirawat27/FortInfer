@@ -11,6 +11,9 @@ program test_math
 
   integer :: failures = 0
 
+  ! the exact-equality tests check the FP32 kernels; test_fused_kernels checks
+  ! the int8-activation decode kernels against them separately
+  call set_cpu_int8(.false.)
   call test_half()
   call test_matvec()
   call test_quant_q8_0()
@@ -330,7 +333,7 @@ contains
   !> Random K-quant / Q8_0 rows: fused kernels must equal dequant+dot.
   subroutine test_fused_kernels()
     integer, parameter :: n_in = 512, n_out = 7
-    real(sp) :: x(n_in), y(n_out), ref(n_out), r(1024)
+    real(sp) :: x(n_in), y(n_out), ref(n_out), r(1024), y8(n_out)
     type(qmatrix_t) :: w
     integer :: t, gt, bb, nb, j, b
     integer, parameter :: types(10) = [ggml_q8_0, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, &
@@ -358,6 +361,12 @@ contains
       call matvec(w, x, y)
       call check('fused ' // trim(ggml_type_name(gt)) // ' == dequant+dot', &
                  maxval(abs(y - ref)) <= 1e-4_sp * max(1.0_sp, maxval(abs(ref))))
+      ! int8 activations (per-32 scale): error ~ 1/254 of each |x| term
+      call set_cpu_int8(.true., all=.true.)
+      call matvec(w, x, y8)
+      call set_cpu_int8(.false.)
+      call check('int8 ' // trim(ggml_type_name(gt)) // ' ~ dequant+dot', &
+                 maxval(abs(y8 - ref)) <= 2e-2_sp * maxval(abs(ref)) + 1e-3_sp)
       deallocate(w%q)
     end do
   end subroutine test_fused_kernels

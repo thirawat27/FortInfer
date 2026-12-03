@@ -264,7 +264,7 @@ module fortinfer_cuda
                  k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_geglu, k_rope, &
                  k_attn_part, k_attn_part_tile, k_attn_combine, &
                  k_attn_part_h, k_attn_part_tile_h, k_rope_h, k_store_h, k_fa_tc64, k_fa_tc128, k_fa_tc256, &
-                 k_attn_dec, k_attn_dec_h, k_qkv_post, k_add_rmsnorm, &
+                 k_attn_dec, k_attn_dec_h, k_qkv_post, k_add_rmsnorm, k_nll, &
                  k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1, k_tc_q2k, k_tc_q3k, k_tc_f16, k_tc_bf16
   !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
   type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
@@ -287,6 +287,13 @@ module fortinfer_cuda
   !> kernels into a CUDA graph and updates the instantiated graph in place
   !> (cuGraphExecUpdate): one cuGraphLaunch instead of ~570 cuLaunchKernel.
   type(c_ptr) :: stream = c_null_ptr, graph_exec = c_null_ptr
+  !> LoRA (fine-tuning / --lora): applied after the q and v mat-muls while
+  !> lora_dev_on; lora_u (r, n_batch) and lora_t (max(q_dim, kv_dim), n_batch) scratch
+  logical :: lora_dev_on = .false.
+  integer(c_int64_t) :: lora_u = 0, lora_t = 0
+  !> fine-tuning loss: logits of up to nll_cols columns, targets and per-column NLL
+  integer, parameter :: nll_cols = 16
+  integer(c_int64_t) :: nll_l = 0, nll_tg = 0, nll_o = 0
   logical :: have_graphs = .false., use_graphs = .true.
   character(len=:), allocatable, target :: ptx_image
   character(len=:), allocatable :: device_name
@@ -304,6 +311,7 @@ module fortinfer_cuda
     integer(c_int64_t) :: bq = 0, bk = 0, bv = 0, q_norm = 0, k_norm = 0
     integer(c_int64_t) :: post_attn_norm = 0, post_ffn_norm = 0   !< Gemma 2/3
     integer(c_int64_t) :: kcache = 0, vcache = 0
+    type(gpu_mat_t) :: lqa, lqb, lva, lvb        !< LoRA A (dim, r) and scale*B (r, out) on q and v
   end type gpu_layer_t
 
   type, public :: gpu_model_t
@@ -329,6 +337,7 @@ module fortinfer_cuda
   public :: gpu_init, gpu_device_name, gpu_offload, gpu_layer_forward, gpu_output, gpu_free, gpu_kv_shift, gpu_alloc
   public :: gpu_upload_vec, gpu_download_vec, gpu_upload_mat, gpu_column, gpu_set_mmq, gpu_set_tc, gpu_has_tc, gpu_matmul_host
   public :: gpu_set_kv_f16, gpu_attention_host, gpu_decode, gpu_set_graphs, gpu_profile_report
+  public :: gpu_lora_set, gpu_lora_enable, gpu_seq_nll
 
 contains
 
@@ -420,6 +429,7 @@ contains
     if (.not. get_fn('fi_attn_dec', k_attn_dec, msg)) return
     if (.not. get_fn('fi_qkv_post', k_qkv_post, msg)) return
     if (.not. get_fn('fi_add_rmsnorm', k_add_rmsnorm, msg)) return
+    if (.not. get_fn('fi_nll', k_nll, msg)) return
     if (.not. get_fn('fi_attn_dec_h', k_attn_dec_h, msg)) return
     if (.not. get_fn('fi_rope_h', k_rope_h, msg)) return
     if (.not. get_fn('fi_store_h', k_store_h, msg)) return
@@ -804,6 +814,8 @@ contains
     type(gpu_model_t) :: empty
     ! Device memory is released with the process-wide context at exit.
     g = empty
+    lora_u = 0; lora_t = 0; lora_dev_on = .false.
+    nll_l = 0; nll_tg = 0; nll_o = 0
   end subroutine gpu_free
 
   ! ======================================================== launchers ======
@@ -1302,6 +1314,10 @@ contains
       call g_matmul(d%wk, g%xb, kslot, n)
       call g_matmul(d%wv, g%xb, vslot, n)
       call keep_xq(.false.)
+      if (lora_dev_on .and. d%lqa%ptr /= 0) then
+        call g_lora(d%lqa, d%lqb, g%xb, g%q, q_dim, n)
+        call g_lora(d%lva, d%lvb, g%xb, vslot, kv_dim, n)
+      end if
       if (cfg%has_qkv_bias) then
         call g_add_bias(g%q,  d%bq, q_dim,  n)
         call g_add_bias(kslot, d%bk, kv_dim, n)
@@ -1441,5 +1457,86 @@ contains
     call g_matmul(g%output, g%xb, g%logits, 1)
     call gpu_download_vec(logits, g%logits)
   end subroutine gpu_output
+
+  ! ======================================================== LoRA / loss ====
+
+  !> y(n_out, n) += B^T (A^T x): two small FP32 mat-muls through scratch.
+  subroutine g_lora(a, b, x, y, n_out, n)
+    type(gpu_mat_t),    intent(in) :: a, b
+    integer(c_int64_t), intent(in) :: x, y
+    integer,            intent(in) :: n_out, n
+    call g_matmul(a, x, lora_u, n)
+    call g_matmul(b, lora_u, lora_t, n)
+    call g_add(y, lora_t, n_out * n)
+  end subroutine g_lora
+
+  !> Upload the LoRA blocks of GPU layer l (b already multiplied by the scale).
+  !> Device buffers are allocated on the first call and overwritten afterwards,
+  !> so the pointers captured in a decode CUDA graph stay valid.
+  subroutine gpu_lora_set(cfg, g, l, aq, bq, av, bv)
+    type(model_config_t), intent(in)    :: cfg
+    type(gpu_model_t),    intent(inout) :: g
+    integer,              intent(in)    :: l
+    real(sp), intent(in), contiguous    :: aq(:,:), bq(:,:), av(:,:), bv(:,:)
+    integer :: r, q_dim, kv_dim
+    if (.not. g%active .or. l < g%first_layer) return
+    r = size(aq, 2)
+    q_dim = cfg%head_dim * cfg%n_heads; kv_dim = cfg%head_dim * cfg%n_kv_heads
+    if (lora_u == 0) then
+      lora_u = dalloc(g, 4_i64 * max(r, 16) * g%n_batch)
+      lora_t = dalloc(g, 4_i64 * max(q_dim, kv_dim) * g%n_batch)
+    end if
+    associate (d => g%layers(l))
+      call put(d%lqa, aq); call put(d%lqb, bq)
+      call put(d%lva, av); call put(d%lvb, bv)
+    end associate
+  contains
+    subroutine put(m, a)
+      type(gpu_mat_t), intent(inout) :: m
+      real(sp), intent(in), contiguous, target :: a(:,:)
+      if (m%ptr == 0) then
+        m%gtype = ggml_f32; m%n_in = size(a, 1); m%n_out = size(a, 2)
+        m%row_bytes = 4_i64 * m%n_in
+        m%ptr = dalloc(g, 4_i64 * size(a, kind=i64))
+      end if
+      call gpu_upload_mat(m%ptr, a)
+    end subroutine put
+  end subroutine gpu_lora_set
+
+  subroutine gpu_lora_enable(on)
+    logical, intent(in) :: on
+    lora_dev_on = on
+  end subroutine gpu_lora_enable
+
+  !> Per-token negative log-likelihood after a forward pass over n tokens with
+  !> everything (output head included) on the GPU: nll(t) = -log p(tgt(t) | tokens
+  !> <= t) for the residual stream left in column t of g%x; tgt(t) < 0 skips t.
+  subroutine gpu_seq_nll(cfg, g, n, tgt, nll)
+    type(model_config_t), intent(in)    :: cfg
+    type(gpu_model_t),    intent(inout) :: g
+    integer,              intent(in)    :: n
+    real(sp), intent(in)  :: tgt(:)
+    real(sp), intent(out) :: nll(:)
+    integer :: c0, nc, nmax
+    integer(c_int64_t), target :: a_l, a_t, a_o
+    integer(c_int), target :: a_v
+    real(c_float), target :: a_c
+    nmax = min(nll_cols, g%n_batch)
+    if (nll_l == 0) then
+      nll_l  = dalloc(g, 4_i64 * g%output%n_out * nmax)
+      nll_tg = dalloc(g, 4_i64 * g%n_batch)
+      nll_o  = dalloc(g, 4_i64 * g%n_batch)
+    end if
+    call gpu_upload_vec(nll_tg, tgt(1:n))
+    call g_rmsnorm(g%xb, g%x, g%output_norm, cfg%dim, cfg%norm_eps, n)
+    a_v = g%output%n_out; a_c = cfg%final_softcap
+    do c0 = 1, n, nmax
+      nc = min(nmax, n - c0 + 1)
+      call g_matmul(g%output, gpu_column(g%xb, cfg%dim, c0), nll_l, nc)
+      a_l = nll_l; a_t = nll_tg + 4_c_int64_t * (c0 - 1); a_o = nll_o + 4_c_int64_t * (c0 - 1)
+      call launch(k_nll, nc, 256, [c_loc(a_l), c_loc(a_v), c_loc(a_t), c_loc(a_c), c_loc(a_o)])
+    end do
+    call gpu_download_vec(nll(1:n), nll_o)
+  end subroutine gpu_seq_nll
 
 end module fortinfer_cuda

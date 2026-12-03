@@ -7,6 +7,9 @@ program fortinfer_cli
   use fortinfer_cuda, only: gpu_set_mmq, gpu_set_tc, gpu_set_kv_f16, gpu_set_graphs
   use fortinfer_tokenizer, only: tokenizer_chat, tokenizer_chat_next, chat_names
   use fortinfer_sampler, only: sampler_seed
+  use fortinfer_lora, only: lora, lora_load
+  use fortinfer_math, only: set_cpu_int8
+  use fortinfer_finetune, only: finetune_opts_t, finetune_run, lora_activate
   implicit none
 
   type(engine_t), allocatable :: eng
@@ -18,6 +21,8 @@ program fortinfer_cli
   logical  :: chat, info, tokenize_only, no_bos, ok, seed_set, interactive
   logical  :: shift_on = .true.
   integer, allocatable :: ids(:)
+  type(finetune_opts_t) :: ft
+  character(len=:), allocatable :: train_path, lora_out, lora_in
 
   call os_console_utf8()
 
@@ -27,6 +32,7 @@ program fortinfer_cli
   temp = 0.8_sp; top_p = 0.9_sp
   chat = .false.; interactive = .false.; info = .false.; tokenize_only = .false.; no_bos = .false.; seed_set = .false.
   seed = 0
+  train_path = ''; lora_out = 'adapter.lora'; lora_in = ''
 
   nargs = command_argument_count()
   i = 1
@@ -45,7 +51,7 @@ program fortinfer_cli
     case ('--system');          system_prompt = next_arg()
     case ('-ngl', '--gpu-layers'); ngl = to_int(next_arg())
     case ('-b', '--batch');     n_batch = to_int(next_arg())
-    case ('--no-mmq');          call gpu_set_mmq(.false.)
+    case ('--no-mmq');          call gpu_set_mmq(.false.); call set_cpu_int8(.false.)
     case ('--no-tc');           call gpu_set_tc(.false.)
     case ('--kv-f32');          call gpu_set_kv_f16(.false.)
     case ('--no-graph');        call gpu_set_graphs(.false.)
@@ -55,6 +61,19 @@ program fortinfer_cli
     case ('--info');            info = .true.
     case ('--tokenize');        tokenize_only = .true.
     case ('--no-bos');          no_bos = .true.
+    case ('--train');           train_path = next_arg()
+    case ('--steps');           ft%steps = to_int(next_arg())
+    case ('--lr');              ft%lr = to_real(next_arg())
+    case ('--eps');             ft%eps = to_real(next_arg())
+    case ('--momentum');        ft%momentum = to_real(next_arg())
+    case ('--train-a');         ft%train_a = .true.
+    case ('--lora-rank');       ft%rank = to_int(next_arg())
+    case ('--lora-alpha');      ft%alpha = to_real(next_arg())
+    case ('--train-batch');     ft%batch = to_int(next_arg())
+    case ('--train-len');       ft%max_len = to_int(next_arg())
+    case ('--eval-every');      ft%eval_every = to_int(next_arg())
+    case ('--lora-out');        lora_out = next_arg()
+    case ('--lora');            lora_in = next_arg()
     case ('-h', '--help')
       call usage()
       stop
@@ -89,6 +108,27 @@ program fortinfer_cli
     if (len(prompt) == 0 .and. .not. interactive) stop   ! --info alone: no generation
   end if
   write (error_unit, '(a)') '[backend] ' // eng%gpu_status
+
+  if (len(lora_in) > 0) then
+    call lora_load(lora, eng%cfg, lora_in, ok, errmsg)
+    if (.not. ok) then
+      write (error_unit, '(a)') 'error: ' // errmsg
+      stop 1, quiet=.true.
+    end if
+    call lora_activate(eng)
+    write (error_unit, '(a,i0,a,i0,a)') '[lora] ' // lora_in // ': rank ', lora%r, ', rebuilt from ', &
+      lora%n_log, ' training steps'
+  end if
+  if (len(train_path) > 0) then
+    if (seed_set) ft%seed = seed
+    ft%chat = chat
+    call finetune_run(eng, train_path, ft, lora_out, ok, errmsg)
+    if (.not. ok) then
+      write (error_unit, '(a)') 'error: ' // errmsg
+      stop 1, quiet=.true.
+    end if
+    if (len(prompt) == 0 .and. .not. interactive) stop 0, quiet=.true.
+  end if
 
   if (chat) then
     full = tokenizer_chat(eng%tok, system_prompt, prompt)
@@ -292,7 +332,8 @@ contains
       '  -ngl, --gpu-layers N offload the last N layers to an NVIDIA GPU', &
       '                       (-1 = all layers + output head; default 0 = CPU)', &
       '  -b, --batch N        prompt tokens per prefill pass (default 512, 1 = off)', &
-      '  --no-mmq             GPU prefill in FP32 instead of int8 (tensor cores / dp4a)', &
+      '  --no-mmq             FP32 activations instead of int8 (GPU prefill: tensor', &
+      '                       cores / dp4a; CPU decode: Q4_0..Q5_1, Q8_0)', &
       '  --no-tc              no tensor cores (sm_80+): dp4a int8 prefill, FP32 attention', &
       '  --kv-f32             fp32 GPU KV cache (default fp16: half the VRAM)', &
       '  --no-graph           decode with direct kernel launches instead of a CUDA graph', &
@@ -306,7 +347,22 @@ contains
       '                       instead of dropping the oldest half (context shift)', &
       '      --info           print model hyper-parameters', &
       '      --tokenize       print prompt token ids and exit (loads vocab only)', &
-      '      --no-bos         with --tokenize: no BOS, no special-token parsing'
+      '      --no-bos         with --tokenize: no BOS, no special-token parsing', &
+      'fine-tuning (forward-only LoRA on the quantized model, CPU or GPU):', &
+      '      --train FILE     train a LoRA adapter on FILE: one example per line,', &
+      '                       "prompt<TAB>answer" (only the answer is learned; with', &
+      '                       --chat the prompt uses the chat template) or plain text', &
+      '      --steps N        training steps (default 300)', &
+      '      --lr X           learning rate (default 2e-4)', &
+      '      --eps X          perturbation size (default 1e-3)', &
+      '      --momentum B     momentum over the random directions (default 0)', &
+      '      --train-a        also train LoRA A (default: B only, as LoRA-FA)', &
+      '      --lora-rank R    adapter rank (default 8), --lora-alpha A (default 16)', &
+      '      --train-batch N  examples per step (default 4)', &
+      '      --train-len N    max tokens per example (default 256)', &
+      '      --eval-every N   loss over all examples every N steps (default 50)', &
+      '      --lora-out FILE  where to save the adapter (default adapter.lora)', &
+      '      --lora FILE      apply a saved adapter when generating'
   end subroutine usage
 
 end program fortinfer_cli

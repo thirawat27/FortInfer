@@ -2040,3 +2040,37 @@ extern "C" __global__ void __launch_bounds__(128)
 fi_tc_bf16(const u8* W, long long row_bytes, int n_in, int n_out, const float* X, float* Y, int ntok) {
     tch_generic<true>(W, row_bytes, n_in, n_out, X, Y, ntok);
 }
+
+// Negative log-likelihood of one target token per column of a logits matrix
+// L(vocab, ntok), for forward-only fine-tuning:  out[t] = logsumexp(L[:,t]) -
+// L[tgt[t], t]  (tgt < 0: out = 0).  cap > 0 soft-caps the logits first
+// (Gemma 2).  Targets come as floats (exact below 2^24).
+// Launch: grid ntok, block 256.
+extern "C" __global__ void fi_nll(const float* L, int vocab, const float* tgt, float cap, float* out) {
+    int t = blockIdx.x;
+    int target = (int)tgt[t];
+    if (target < 0 || target >= vocab) {           // uniform per block: no barrier skipped unevenly
+        if (threadIdx.x == 0) out[t] = 0.0f;
+        return;
+    }
+    const float* l = L + (long long)t * vocab;
+    float m = -3.402823e38f;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        float v = l[i];
+        if (cap > 0.0f) v = cap * tanhf(v / cap);
+        m = fmaxf(m, v);
+    }
+    m = block_reduce(m, 1);
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        float v = l[i];
+        if (cap > 0.0f) v = cap * tanhf(v / cap);
+        s += expf(v - m);
+    }
+    s = block_reduce(s, 0);
+    if (threadIdx.x == 0) {
+        float lt = l[target];
+        if (cap > 0.0f) lt = cap * tanhf(lt / cap);
+        out[t] = m + logf(s) - lt;
+    }
+}
