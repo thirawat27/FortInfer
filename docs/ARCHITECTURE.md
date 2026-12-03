@@ -102,21 +102,47 @@ graph LR
     256-position chunks gave too few blocks to fill the GPU. Decode halves the
     chunk (256 → 32) until there are at least 64 blocks; the scratch buffer is
     sized for the smallest chunk (≥ 8 token slots).
+11. **Fewer launches per GPU layer (as llama.cpp fuses).** `fi_qkv_post` does
+    QK-norm + RoPE + the fp16 K/V cache stores in one launch (was up to six), and
+    `fi_add_rmsnorm` does residual add (+ Gemma post-norm) + the next RMSNorm
+    (the FFN norm, or the next layer's attention norm). Same arithmetic in the
+    same order: output is byte-identical. Per layer: 20 → 13 launches.
+12. **Decode attention, "vec" style.** `fi_attn_dec` (head_dim 64/128/256): each
+    lane owns head_dim/32 dims loaded as one vector, each of 4 warps runs its own
+    online softmax over every 4th position, and the warps merge once. Replaces
+    the per-position block reductions of `fi_attn_part` (still used for other
+    head sizes).
+13. **Partial 256-steps in the int8 tensor-core mat-mul.** For the 32-weight
+    block types (Q8_0, Q4_0–Q5_1) `tc_generic` zero-fills missing blocks of the
+    last 256-input step, so any `n_in % 32 == 0` runs on tensor cores. Gemma 3
+    270M (`dim` 640) had fallen back to the FP32 mat-mul for q/k/v/gate/up.
+    One int8 quantization of X is shared by q/k/v and by gate/up.
+14. **CPU prefill as a GEMM micro-kernel.** `matmul_q_rows` dequantizes 4 rows
+    per 256-weight block and runs a 4-row × 4-token register block (16 FMAs per
+    8 loads). The old row-at-a-time loop re-read the whole X tile from L2 for
+    every row. The per-token glue in `forward_batch` (norms, RoPE, cache
+    stores, SwiGLU, residuals) runs under OpenMP.
+15. **GPU kernel profiler.** `FORTINFER_PROFILE=1` disables CUDA graphs and
+    records a CUDA event before and after every launch; per-kernel GPU time is
+    printed after the prompt and after generation (includes ~7 µs of WDDM launch
+    overhead per kernel on Windows).
 
-## Every quant type: FortInfer vs llama.cpp (2026-12-03)
+## Every quant type: FortInfer vs llama.cpp (2026-12-03, afternoon round)
 Full tables, raw runs, method and reproduction steps: [BENCHMARKS.md](BENCHMARKS.md).
 Qwen3-0.6B in 11 quant types plus Gemma 3 270M Q8_0, 252-token prompt, 64
 greedy tokens, same laptop, both engines run back to back:
 
 | | FortInfer / llama.cpp |
 |---|---|
-| GPU decode | 74–90 % |
-| GPU prefill | 48–75 % on Qwen3 (F16 75 %); Gemma 3 13 % (finding 2) |
-| CPU decode | 27–81 % (finding 10) |
-| CPU prefill | 27–79 % |
+| GPU decode | 91 % mean, 76–96 % (F16 130 %, llama.cpp F16 run abnormally slow) |
+| GPU prefill | 67 % mean, 46–80 % (Gemma 3 13 % → 80 %, decision 13) |
+| CPU decode | 52 % mean, 30–100 % (finding 10) |
+| CPU prefill | 83 % mean, 35–142 % (decision 14) |
 
-Greedy output is byte-identical between CPU and GPU for every model except
-Q4_1 (int8 prefill rounding; `--no-mmq --kv-f32` matches the CPU).
+The morning round, before decisions 11–15, had means of 79 / 56 / 47 / 47 %.
+Greedy output is unchanged by decisions 11–15 and byte-identical between CPU
+and GPU for every model except Q4_1 (int8 prefill rounding on a near-tie;
+`--no-mmq --kv-f32` matches the CPU).
 
 ## Verified results (Typhoon 2.5 4B Q4_K_M, qwen3 arch, greedy)
 | Backend | Prompt tok/s | Decode tok/s | Output |
@@ -165,7 +191,7 @@ output identical with the warp-per-position attention kernel; GPU prompt 348 tok
 Unit tests (`build.ps1 -Test`, also under `-fcheck=all`): CPU kernels, hand-built
 Q2_K/Q3_K blocks, RoPE `freq_factors` and linear scaling, and GPU-vs-CPU checks
 (12 weight types × mat-vec / dp4a mat-mul / FP32 mat-mul / tensor-core mat-mul
-(the last on sm_80+) × n_in 512 and 2304).
+(the last on sm_80+) × n_in 512, 2304 and 640).
 
 Tokenizer: 602/602 reference tokenizations from llama.cpp's `ggml-vocab-*.gguf.inp/.out`
 match across 13 vocabularies (qwen2, qwen35, llama-spm, llama-bpe, deepseek-llm,
@@ -174,9 +200,9 @@ deepseek-coder, phi-3, falcon, gpt-2, command-r, mpt, refact, starcoder).
 ## Findings / known limitations
 | # | Finding | Severity | Direction (*proposed*) |
 |---|---|---|---|
-| 1 | GPU prefill is 48–75 % of llama.cpp. Tensor-core int8 MMQ covers all 10 quant types (dp4a fallback on pre-Ampere: Q8_0 and Q4_K–Q6_K only); F16/BF16 use the f16/bf16 tensor-core mat-mul (F16 616 → 9,493 tok/s). One fixed tile shape; Q4_1/Q5_1 (min term) are weakest at ~50 % | Medium | Shape-dependent tile sizes / stream-K as in llama.cpp MMQ (inferred, not profiled) |
-| 10 | CPU: activations stay FP32 (no int8 SIMD dot), so CPU decode is 0.27–0.81× llama.cpp. Every quant type now has a fused mat-vec (Q2_K/Q3_K added). A 16-lane vector-accumulator rewrite helped Q2_K (~+30 %) but halved Q4_0/Q4_1 decode in the threaded path; those use the scalar loop again | Low | int8 activations + integer dot (a first attempt with gfortran was slower than FP32: no VNNI dot product) |
-| 2 | Tensor-core attention covers prefill with head_dim 64/128 and the fp16 cache; other head sizes (Gemma 3 has 256) and `--kv-f32` use FP32 tiles (about 5× slower at 15k; Gemma 3 270M prefill is 13 % of llama.cpp). Decode attention is bounded by reading the fp16 KV cache (45 tok/s at 15k) | Medium | `mma` kernels for other head dims; KV quantization (q8) if long-context decode matters |
+| 1 | GPU prefill is 46–80 % of llama.cpp. Tensor-core int8 MMQ covers all 10 quant types and any n_in % 32 = 0 (dp4a fallback on pre-Ampere: Q8_0 and Q4_K–Q6_K only); F16/BF16 use the f16/bf16 tensor-core mat-mul. One fixed 64×64 tile at 2 blocks/SM (170–236 registers); Q4_1/Q5_1 (min term) are weakest at ~46 %. A 128-row tile was tried and was slower | Medium | Shape-dependent tile sizes / stream-K as in llama.cpp MMQ (inferred, not profiled) |
+| 10 | CPU: activations stay FP32 (no int8 SIMD dot), so CPU decode is 0.30–1.0× llama.cpp (K-quants and Q4_0/Q5_x 30–52 %). Every quant type has a fused mat-vec; Q3_K is branch-free. A 16-lane vector-accumulator rewrite halved Q4_0/Q4_1 decode in the threaded path and a Q2_K bsum rewrite was 0.87–0.95×; both reverted | Medium | int8 activations + integer dot (a first attempt with gfortran was slower than FP32: no VNNI dot product) |
+| 2 | Tensor-core attention covers prefill with head_dim 64/128/256 and the fp16 cache; other head sizes and `--kv-f32` use FP32 tiles (about 5× slower at 15k). Decode attention is bounded by reading the fp16 KV cache (45 tok/s at 15k) | Medium | `mma` kernels for other head dims; KV quantization (q8) if long-context decode matters |
 | 3 | `rope_freqs` divisors and linear scaling are applied, but no Llama-3 / linear-scaled model was available to test end-to-end; YaRN / LongRoPE are not implemented | Medium | Verify with a Llama-3.2 GGUF; add YaRN if needed |
 | 4 | Chat templates are detected by marker strings, not by executing the Jinja template. The Windows console input path (`ReadConsoleW`) was only built; the piped-stdin path was tested | Low | Try `-i` by typing Thai in a console |
 | 9 | BERT (WPM) and Gemma-4 tokenizer models are rejected | Low | Only needed with matching architectures |
@@ -381,6 +407,7 @@ from an unpacked tarball, a checkout (`--source`) or the latest release.
 1. `./build.ps1 -Test` (Windows) / `make test` (Linux, macOS) — release build + unit tests.
 2. `./build.ps1 -Ptx` after editing `gpu/kernels.cu` (needs nvcc + MSVC).
 3. Finding 3 first when a Llama-3.x GGUF is available (`--info` shows `rope_freqs : T`).
-4. Finding 2: head_dim-256 tensor-core attention (Gemma 3 prefill).
+4. Finding 10: an int8-activation CPU mat-vec that maps onto AVX-512 VNNI
+   (`vpdpbusd`), likely as a small C/intrinsics kernel.
 5. Re-measure Typhoon 4B and the long-context table with the current build;
    those numbers predate the decode performance pass.

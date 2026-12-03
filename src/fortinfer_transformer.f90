@@ -252,12 +252,16 @@ contains
     do l = 1, n_cpu
       associate (lw => w%layers(l), x => b%x(:, 1:n), xb => b%xb(:, 1:n), xb2 => b%xb2(:, 1:n))
         ! ---- attention block
+        !$omp parallel do default(shared) private(t)
         do t = 1, n
           call rmsnorm(b%xb(:, t), b%x(:, t), lw%attn_norm, cfg%norm_eps)
         end do
+        !$omp end parallel do
         call matmul_w(lw%wq, xb, b%q(:, 1:n))
         call matmul_w(lw%wk, xb, b%k(:, 1:n))
         call matmul_w(lw%wv, xb, b%v(:, 1:n))
+        ! per token: bias, QK-norm, RoPE, cache store (independent cache slots)
+        !$omp parallel do default(shared) private(t, pos)
         do t = 1, n
           pos = pos0 + t - 1
           if (cfg%has_qkv_bias) then
@@ -274,6 +278,7 @@ contains
           s%key_cache  (:, :, pos + 1, l) = reshape(b%k(:, t), [hd, nkv])
           s%value_cache(:, :, pos + 1, l) = reshape(b%v(:, t), [hd, nkv])
         end do
+        !$omp end parallel do
 
         ! queries are independent once every K/V of the chunk is cached
         !$omp parallel default(none) shared(b, s, n, pos0, hd, nh, nkv, l, cfg) private(t, att)
@@ -292,16 +297,22 @@ contains
         call add_residual(lw%post_attn_norm)
 
         ! ---- SwiGLU / GEGLU feed-forward block
+        !$omp parallel do default(shared) private(t)
         do t = 1, n
           call rmsnorm(b%xb(:, t), b%x(:, t), lw%ffn_norm, cfg%norm_eps)
         end do
+        !$omp end parallel do
         call matmul_w(lw%w_gate, xb, b%hb(:, 1:n))
         call matmul_w(lw%w_up,   xb, b%hb2(:, 1:n))
-        if (cfg%ffn_gelu) then
-          call geglu(b%hb(:, 1:n), b%hb2(:, 1:n))
-        else
-          call swiglu(b%hb(:, 1:n), b%hb2(:, 1:n))
-        end if
+        !$omp parallel do default(shared) private(t)
+        do t = 1, n
+          if (cfg%ffn_gelu) then
+            call geglu(b%hb(:, t), b%hb2(:, t))
+          else
+            call swiglu(b%hb(:, t), b%hb2(:, t))
+          end if
+        end do
+        !$omp end parallel do
         call matmul_w(lw%w_down, b%hb(:, 1:n), xb2)
         call add_residual(lw%post_ffn_norm)
       end associate
@@ -339,14 +350,16 @@ contains
     subroutine add_residual(pw)
       real(sp), allocatable, intent(in) :: pw(:)
       integer :: k
-      if (cfg%has_post_norm) then
-        do k = 1, n
+      !$omp parallel do default(shared) private(k)
+      do k = 1, n
+        if (cfg%has_post_norm) then
           call rmsnorm(b%xb(:, k), b%xb2(:, k), pw, cfg%norm_eps)
-        end do
-        b%x(:, 1:n) = b%x(:, 1:n) + b%xb(:, 1:n)
-      else
-        b%x(:, 1:n) = b%x(:, 1:n) + b%xb2(:, 1:n)
-      end if
+          b%x(:, k) = b%x(:, k) + b%xb(:, k)
+        else
+          b%x(:, k) = b%x(:, k) + b%xb2(:, k)
+        end if
+      end do
+      !$omp end parallel do
     end subroutine add_residual
   end subroutine forward_batch
 

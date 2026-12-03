@@ -192,6 +192,24 @@ module fortinfer_cuda
       type(c_ptr), value :: graph
       integer(c_int) :: r
     end function
+    ! ---- events (FORTINFER_PROFILE=1 only)
+    function i_cuEventCreate(ev, flags) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), intent(out) :: ev
+      integer(c_int), value :: flags
+      integer(c_int) :: r
+    end function
+    function i_cuEventRecord(ev, stream) bind(C) result(r)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: ev, stream
+      integer(c_int) :: r
+    end function
+    function i_cuEventElapsedTime(ms, a, b) bind(C) result(r)
+      import :: c_int, c_ptr, c_float
+      real(c_float), intent(out) :: ms
+      type(c_ptr), value :: a, b
+      integer(c_int) :: r
+    end function
   end interface
 
   procedure(i_cuInit),              pointer :: cuInit              => null()
@@ -218,6 +236,25 @@ module fortinfer_cuda
   procedure(i_cuGraphLaunch),       pointer :: cuGraphLaunch       => null()
   procedure(i_cuGraphDestroy),      pointer :: cuGraphDestroy      => null()
   procedure(i_cuGraphDestroy),      pointer :: cuGraphExecDestroy  => null()
+  procedure(i_cuEventCreate),       pointer :: cuEventCreate       => null()
+  procedure(i_cuEventRecord),       pointer :: cuEventRecord       => null()
+  procedure(i_cuEventElapsedTime),  pointer :: cuEventElapsedTime  => null()
+
+  ! ---- kernel profiler (FORTINFER_PROFILE=1): an event before every launch,
+  ! GPU time between consecutive events summed per kernel name
+  !> g_matmul reuses the int8 X in mmq_xq while q_keep is set and X, n, n_in match
+  logical :: q_keep = .false.
+  integer(c_int64_t) :: q_src = 0
+  integer :: q_n = 0, q_in = 0
+  logical :: prof_on = .false.
+  integer, parameter :: prof_cap = 2048, prof_nmax = 128
+  type(c_ptr) :: prof_ev(0:prof_cap), prof_ev2(prof_cap)
+  type(c_ptr) :: prof_fn(prof_cap) = c_null_ptr
+  integer :: prof_n = 0, prof_nk = 0
+  type(c_ptr) :: prof_kfn(prof_nmax) = c_null_ptr
+  character(len=24) :: prof_kname(prof_nmax) = ''
+  real(dp) :: prof_ms(prof_nmax) = 0
+  integer :: prof_cnt(prof_nmax) = 0
 
   ! ------------------------------------------------------ process state ----
   logical     :: initialised = .false.
@@ -226,7 +263,8 @@ module fortinfer_cuda
                  k_quantize_q8, k_mmq_q4k, k_mmq_q6k, k_mmq_q5k, k_mmq_q8_0, k_matvec_q8_0, k_matvec_q5k, &
                  k_tc_q4k, k_tc_q5k, k_tc_q6k, k_tc_q8_0, k_add_bias, k_rmsnorm, k_rmsnorm_heads, k_add, k_swiglu, k_geglu, k_rope, &
                  k_attn_part, k_attn_part_tile, k_attn_combine, &
-                 k_attn_part_h, k_attn_part_tile_h, k_rope_h, k_store_h, k_fa_tc64, k_fa_tc128, &
+                 k_attn_part_h, k_attn_part_tile_h, k_rope_h, k_store_h, k_fa_tc64, k_fa_tc128, k_fa_tc256, &
+                 k_attn_dec, k_attn_dec_h, k_qkv_post, k_add_rmsnorm, &
                  k_rope_table, k_rope_cs, k_tc_q4_0, k_tc_q4_1, k_tc_q5_0, k_tc_q5_1, k_tc_q2k, k_tc_q3k, k_tc_f16, k_tc_bf16
   !> Mat-vec kernels for the 32-weight block types, indexed by GGML type id (2, 3, 6, 7).
   type(c_ptr) :: k_mv32(ggml_q4_0:ggml_q5_1) = c_null_ptr
@@ -290,7 +328,7 @@ module fortinfer_cuda
 
   public :: gpu_init, gpu_device_name, gpu_offload, gpu_layer_forward, gpu_output, gpu_free, gpu_kv_shift, gpu_alloc
   public :: gpu_upload_vec, gpu_download_vec, gpu_upload_mat, gpu_column, gpu_set_mmq, gpu_set_tc, gpu_has_tc, gpu_matmul_host
-  public :: gpu_set_kv_f16, gpu_attention_host, gpu_decode, gpu_set_graphs
+  public :: gpu_set_kv_f16, gpu_attention_host, gpu_decode, gpu_set_graphs, gpu_profile_report
 
 contains
 
@@ -379,6 +417,10 @@ contains
     if (.not. get_fn('fi_attn_part_tile', k_attn_part_tile, msg)) return
     if (.not. get_fn('fi_attn_part_h', k_attn_part_h, msg)) return
     if (.not. get_fn('fi_attn_part_tile_h', k_attn_part_tile_h, msg)) return
+    if (.not. get_fn('fi_attn_dec', k_attn_dec, msg)) return
+    if (.not. get_fn('fi_qkv_post', k_qkv_post, msg)) return
+    if (.not. get_fn('fi_add_rmsnorm', k_add_rmsnorm, msg)) return
+    if (.not. get_fn('fi_attn_dec_h', k_attn_dec_h, msg)) return
     if (.not. get_fn('fi_rope_h', k_rope_h, msg)) return
     if (.not. get_fn('fi_store_h', k_store_h, msg)) return
     if (.not. get_fn('fi_rope_table', k_rope_table, msg)) return
@@ -399,7 +441,20 @@ contains
       if (.not. get_fn('fi_tc_bf16', k_tc_bf16, msg)) return
       if (.not. get_fn('fi_fa_tc64', k_fa_tc64, msg)) return
       if (.not. get_fn('fi_fa_tc128', k_fa_tc128, msg)) return
+      if (.not. get_fn('fi_fa_tc256', k_fa_tc256, msg)) return
     end if
+    block
+      character(len=8) :: env
+      integer :: st, i
+      call get_environment_variable('FORTINFER_PROFILE', env, status=st)
+      if (st == 0 .and. env /= '0' .and. associated(cuEventElapsedTime)) then
+        prof_on = .true.
+        do i = 0, prof_cap
+          call check(cuEventCreate(prof_ev(i), 0_c_int), 'cuEventCreate')
+          if (i > 0) call check(cuEventCreate(prof_ev2(i), 0_c_int), 'cuEventCreate')
+        end do
+      end if
+    end block
     initialised = .true.
     ok = .true.
     msg = ''
@@ -445,6 +500,11 @@ contains
     f = sym('cuGraphDestroy');              if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphDestroy)
     f = sym('cuGraphExecDestroy');          if (.not. c_associated(f)) return; call c_f_procpointer(f, cuGraphExecDestroy)
     have_graphs = .true.
+    f = sym('cuEventCreate');               if (.not. c_associated(f)) return; call c_f_procpointer(f, cuEventCreate)
+    f = sym('cuEventRecord');               if (.not. c_associated(f)) return; call c_f_procpointer(f, cuEventRecord)
+    f = sym('cuEventElapsedTime_v2');       if (.not. c_associated(f)) f = sym('cuEventElapsedTime')
+    if (.not. c_associated(f)) return
+    call c_f_procpointer(f, cuEventElapsedTime)
   contains
     type(c_funptr) function sym(name)
       character(len=*), intent(in) :: name
@@ -459,6 +519,10 @@ contains
     integer(c_int) :: r
     r = cuModuleGetFunction(fn, cu_mod, name // c_null_char)
     get_fn = .not. fail(r, 'cuModuleGetFunction ' // name, msg)
+    if (get_fn .and. prof_nk < prof_nmax) then     ! names for the profiler
+      prof_nk = prof_nk + 1
+      prof_kfn(prof_nk) = fn; prof_kname(prof_nk) = name
+    end if
   end function get_fn
 
   logical function fail(r, what, msg)
@@ -744,12 +808,80 @@ contains
 
   ! ======================================================== launchers ======
 
+  !> Profiler: events right before and after the launch of fn (kernel time only,
+  !> launch gaps excluded).
+  subroutine prof_event(fn)
+    type(c_ptr), intent(in) :: fn
+    if (prof_n == prof_cap) call prof_flush()
+    prof_n = prof_n + 1
+    prof_fn(prof_n) = fn
+    call check(cuEventRecord(prof_ev(prof_n), stream), 'cuEventRecord')
+  end subroutine prof_event
+  subroutine prof_after()
+    call check(cuEventRecord(prof_ev2(prof_n), stream), 'cuEventRecord')
+  end subroutine prof_after
+
+  !> Profiler: close the open interval, wait, and add each interval to its kernel.
+  subroutine prof_flush()
+    integer :: i, k
+    real(c_float) :: ms
+    if (prof_n == 0) return
+    call check(cuCtxSynchronize(), 'cuCtxSynchronize')
+    do i = 1, prof_n
+      call check(cuEventElapsedTime(ms, prof_ev(i), prof_ev2(i)), 'cuEventElapsedTime')
+      do k = 1, prof_nk
+        if (c_associated(prof_kfn(k), prof_fn(i))) exit
+      end do
+      if (k > prof_nk) cycle
+      prof_ms(k) = prof_ms(k) + ms; prof_cnt(k) = prof_cnt(k) + 1
+    end do
+    prof_n = 0
+  end subroutine prof_flush
+
+  !> Print and reset the per-kernel GPU times (FORTINFER_PROFILE=1), e.g. after
+  !> the prompt and after generation.
+  subroutine gpu_profile_report(label)
+    character(len=*), intent(in) :: label
+    integer :: k, best, done(prof_nmax)
+    real(dp) :: tot
+    if (.not. prof_on) return
+    call prof_flush()
+    tot = sum(prof_ms)
+    write (0, '(a,a,a,f0.3,a)') '[profile ', label, '] GPU ', tot, ' ms'
+    done = 0
+    do
+      best = 0
+      do k = 1, prof_nk
+        if (done(k) == 0 .and. prof_cnt(k) > 0) then
+          if (best == 0) then
+            best = k
+          else if (prof_ms(k) > prof_ms(best)) then
+            best = k
+          end if
+        end if
+      end do
+      if (best == 0) exit
+      done(best) = 1
+      write (0, '(2x,a24,f10.3,a,f6.1,a,i8,a,f9.2,a)') prof_kname(best), prof_ms(best), ' ms ', &
+        100 * prof_ms(best) / max(tot, 1d-9), ' %', prof_cnt(best), ' calls ', &
+        1000 * prof_ms(best) / prof_cnt(best), ' us'
+    end do
+    prof_ms = 0; prof_cnt = 0
+  end subroutine gpu_profile_report
+
+  subroutine keep_xq(on)
+    logical, intent(in) :: on
+    q_keep = on; q_src = 0
+  end subroutine keep_xq
+
   subroutine launch(fn, grid, block, params)
     type(c_ptr), intent(in) :: fn
     integer,     intent(in) :: grid, block
     type(c_ptr), intent(in) :: params(:)
+    if (prof_on) call prof_event(fn)
     call check(cuLaunchKernel(fn, int(grid, c_int), 1_c_int, 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
                               0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
+    if (prof_on) call prof_after()
   end subroutine launch
 
   !> Y(:, 1:n) = W X(:, 1:n).  A single token uses the mat-vec kernels
@@ -775,12 +907,19 @@ contains
         return
       end if
       ! int8 paths: dp4a and tensor cores for Q8_0 / Q4_K..Q6_K; Q4_0..Q5_1, Q2_K, Q3_K on tensor cores only
-      if (use_mmq .and. mod(m%n_in, 256) == 0 .and. &
+      ! (32-weight-block types on tensor cores also take n_in % 32 == 0, e.g. Gemma 3's 640)
+      if (use_mmq .and. ((mod(m%n_in, 256) == 0 .and. &
           (any(m%gtype == [ggml_q4_k, ggml_q5_k, ggml_q6_k, ggml_q8_0]) .or. &
-           (have_tc .and. use_tc .and. any(m%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, ggml_q2_k, ggml_q3_k])))) then
+           (have_tc .and. use_tc .and. any(m%gtype == [ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1, ggml_q2_k, ggml_q3_k])))) &
+          .or. (have_tc .and. use_tc .and. mod(m%n_in, 32) == 0 .and. &
+                any(m%gtype == [ggml_q8_0, ggml_q4_0, ggml_q4_1, ggml_q5_0, ggml_q5_1])))) then
         a_q = mmq_xq; a_d = mmq_xd               ! int8 X + dp4a kernels
-        call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
-                    [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
+        ! one quantization per input shared by consecutive mat-muls (q/k/v, gate/up)
+        if (.not. (q_keep .and. x == q_src .and. n == q_n .and. m%n_in == q_in)) then
+          call launch(k_quantize_q8, int((int(n, i64) * (m%n_in / 32) + 7) / 8), 256, &
+                      [c_loc(a_x), c_loc(a_q), c_loc(a_d), c_loc(a_in), c_loc(a_n)])
+          q_src = merge(x, 0_c_int64_t, q_keep); q_n = n; q_in = m%n_in
+        end if
         if (have_tc .and. use_tc) then         ! int8 tensor cores: 64 rows x 64 (Q2_K 32) tokens per block
           select case (m%gtype)
           case (ggml_q4_k); fn = k_tc_q4k
@@ -866,16 +1005,20 @@ contains
     type(c_ptr), intent(in) :: fn
     integer,     intent(in) :: gx, gy, block
     type(c_ptr), intent(in) :: params(:)
+    if (prof_on) call prof_event(fn)
     call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), 1_c_int, int(block, c_int), 1_c_int, 1_c_int, &
                               0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
+    if (prof_on) call prof_after()
   end subroutine launch2
 
   subroutine launch3(fn, gx, gy, gz, block, params)
     type(c_ptr), intent(in) :: fn
     integer,     intent(in) :: gx, gy, gz, block
     type(c_ptr), intent(in) :: params(:)
+    if (prof_on) call prof_event(fn)
     call check(cuLaunchKernel(fn, int(gx, c_int), int(gy, c_int), int(gz, c_int), int(block, c_int), 1_c_int, &
                               1_c_int, 0_c_int, stream, params, c_null_ptr), 'cuLaunchKernel')
+    if (prof_on) call prof_after()
   end subroutine launch3
 
   !> RMSNorm of n token columns of length dim.
@@ -889,6 +1032,38 @@ contains
     a_o = o; a_x = x; a_w = w; a_n = dim; a_eps = eps
     call launch(k_rmsnorm, n, 1024, [c_loc(a_o), c_loc(a_x), c_loc(a_w), c_loc(a_n), c_loc(a_eps)])
   end subroutine g_rmsnorm
+
+  !> x += r (r first RMSNorm-ed with pw when pw /= 0); then o = RMSNorm(x) * w
+  !> unless w == 0.  n token columns of length dim.
+  subroutine g_add_rmsnorm(x, r, pw, w, o, dim, eps, n)
+    integer(c_int64_t), intent(in) :: x, r, pw, w, o
+    integer,  intent(in) :: dim, n
+    real(sp), intent(in) :: eps
+    integer(c_int64_t), target :: a_x, a_r, a_pw, a_w, a_o
+    integer(c_int), target :: a_n
+    real(c_float),  target :: a_eps
+    a_x = x; a_r = r; a_pw = pw; a_w = w; a_o = o; a_n = dim; a_eps = eps
+    call launch(k_add_rmsnorm, n, 1024, [c_loc(a_x), c_loc(a_r), c_loc(a_pw), c_loc(a_w), c_loc(a_o), &
+                                         c_loc(a_n), c_loc(a_eps)])
+  end subroutine g_add_rmsnorm
+
+  !> Per-head RMSNorm (qn / kn, 0 = none) + RoPE (table cs) of q(hd, nh, ntok)
+  !> and k(hd, nkv, ntok) in place, plus fp16 stores of k and v to kh / vh
+  !> when vh /= 0.  Replaces g_rmsnorm_heads x2 + g_rope_cs x2 + g_store_h x2.
+  subroutine g_qkv_post(q, k, v, qn, kn, hd, nh, nkv, n_rot, rope_type, ntok, cs, eps, kh, vh)
+    integer(c_int64_t), intent(in) :: q, k, v, qn, kn, cs, kh, vh
+    integer,  intent(in) :: hd, nh, nkv, n_rot, rope_type, ntok
+    real(sp), intent(in) :: eps
+    integer(c_int64_t), target :: a_q, a_k, a_v, a_qn, a_kn, a_cs, a_kh, a_vh
+    integer(c_int), target :: a_hd, a_nh, a_nkv, a_rot, a_neox
+    real(c_float),  target :: a_eps
+    a_q = q; a_k = k; a_v = v; a_qn = qn; a_kn = kn; a_cs = cs; a_kh = kh; a_vh = vh
+    a_hd = hd; a_nh = nh; a_nkv = nkv; a_rot = n_rot; a_eps = eps
+    a_neox = merge(1, 0, rope_type == rope_neox)
+    call launch2(k_qkv_post, nh + nkv + merge(nkv, 0, vh /= 0), ntok, 128, &
+                 [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_qn), c_loc(a_kn), c_loc(a_hd), c_loc(a_nh), &
+                  c_loc(a_nkv), c_loc(a_rot), c_loc(a_neox), c_loc(a_cs), c_loc(a_eps), c_loc(a_kh), c_loc(a_vh)])
+  end subroutine g_qkv_post
 
   subroutine g_rmsnorm_heads(v, w, hd, nheads, eps)
     integer(c_int64_t), intent(in) :: v, w
@@ -1025,15 +1200,24 @@ contains
         a_ch = a_ch / 2
       end do
       a_nc = (max_seq + a_ch - 1) / a_ch   ! token 0's partials only: fits (see gpu_offload)
-      call launch3(merge(k_attn_part_h, k_attn_part, f16), (n_pos0 + a_ch - 1) / a_ch, nh / a_gb, 1, 256, &
-                   [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
-                    c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_ch), &
-                    c_loc(a_win), c_loc(a_cap)])
-    else if (f16 .and. have_tc .and. use_tc .and. (hd == 64 .or. hd == 128)) then
+      if (hd == 64 .or. hd == 128 .or. hd == 256) then
+        ! vector kernel: lane-owned dims, per-warp online softmax (fi_attn_dec)
+        call launch3(merge(k_attn_dec_h, k_attn_dec, f16), (n_pos0 + a_ch - 1) / a_ch, nh / a_gb, 1, 128, &
+                     [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                      c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_ch), &
+                      c_loc(a_win), c_loc(a_cap)])
+      else
+        call launch3(merge(k_attn_part_h, k_attn_part, f16), (n_pos0 + a_ch - 1) / a_ch, nh / a_gb, 1, 256, &
+                     [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
+                      c_loc(a_hd), c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_ch), &
+                      c_loc(a_win), c_loc(a_cap)])
+      end if
+    else if (f16 .and. have_tc .and. use_tc .and. (hd == 64 .or. hd == 128 .or. hd == 256)) then
       ! prefill on tensor cores: 64 query rows (64/gb tokens x gb heads) per block
       a_nt = ntok
       tq = 64 / a_gb
-      call launch3(merge(k_fa_tc128, k_fa_tc64, hd == 128), att_nchunk(n_pos0 + ntok - 1), &
+      call launch3(merge(k_fa_tc256, merge(k_fa_tc128, k_fa_tc64, hd == 128), hd == 256), &
+                   att_nchunk(n_pos0 + ntok - 1), &
                    nh / a_gb, (ntok + tq - 1) / tq, 128, &
                    [c_loc(a_q), c_loc(a_k), c_loc(a_v), c_loc(a_a), &
                     c_loc(a_nh), c_loc(a_nkv), c_loc(a_np), c_loc(a_nc), c_loc(a_gb), c_loc(a_nt), &
@@ -1096,7 +1280,7 @@ contains
     type(gpu_model_t),    intent(in) :: g
     integer, intent(in) :: l, pos0, n
     integer :: hd, nh, nkv, kv_dim, q_dim
-    integer(c_int64_t) :: kslot, vslot, cs
+    integer(c_int64_t) :: kslot, vslot, cs, qn, kn, kh, vh, pw, nw
 
     hd = cfg%head_dim; nh = cfg%n_heads; nkv = cfg%n_kv_heads
     q_dim = hd * nh; kv_dim = hd * nkv
@@ -1111,18 +1295,17 @@ contains
         vslot = d%vcache + 4_c_int64_t * kv_dim * pos0
       end if
 
-      call g_rmsnorm(g%xb, g%x, d%attn_norm, cfg%dim, cfg%norm_eps, n)
+      ! the previous GPU layer already left RMSNorm(x) * attn_norm in g%xb (fused add)
+      if (l == g%first_layer) call g_rmsnorm(g%xb, g%x, d%attn_norm, cfg%dim, cfg%norm_eps, n)
+      call keep_xq(.true.)                   ! q, k, v share one quantized g%xb
       call g_matmul(d%wq, g%xb, g%q, n)
       call g_matmul(d%wk, g%xb, kslot, n)
       call g_matmul(d%wv, g%xb, vslot, n)
+      call keep_xq(.false.)
       if (cfg%has_qkv_bias) then
         call g_add_bias(g%q,  d%bq, q_dim,  n)
         call g_add_bias(kslot, d%bk, kv_dim, n)
         call g_add_bias(vslot, d%bv, kv_dim, n)
-      end if
-      if (cfg%has_qk_norm) then
-        call g_rmsnorm_heads(g%q,   d%q_norm, hd, nh * n,  cfg%norm_eps)
-        call g_rmsnorm_heads(kslot, d%k_norm, hd, nkv * n, cfg%norm_eps)
       end if
       ! RoPE table: same for every layer of this pass, built at the first GPU layer
       if (l == g%first_layer) then
@@ -1131,29 +1314,40 @@ contains
       end if
       cs = g%rope_cs
       if (layer_local_rope(cfg, l)) cs = g%rope_cs_swa
-      call g_rope_cs(g%q,   hd, nh,  cfg%n_rot, cfg%rope_type, n, cs)
-      call g_rope_cs(kslot, hd, nkv, cfg%n_rot, cfg%rope_type, n, cs)
-      if (g%kv_es == 2) then
-        call g_store_h(kslot, d%kcache + 2_c_int64_t * kv_dim * pos0, kv_dim * n)
-        call g_store_h(vslot, d%vcache + 2_c_int64_t * kv_dim * pos0, kv_dim * n)
+      qn = 0; kn = 0
+      if (cfg%has_qk_norm) then
+        qn = d%q_norm; kn = d%k_norm
       end if
+      kh = 0; vh = 0
+      if (g%kv_es == 2) then
+        kh = d%kcache + 2_c_int64_t * kv_dim * pos0
+        vh = d%vcache + 2_c_int64_t * kv_dim * pos0
+      end if
+      ! QK-norm + RoPE + fp16 K/V stores in one launch
+      call g_qkv_post(g%q, kslot, vslot, qn, kn, hd, nh, nkv, cfg%n_rot, cfg%rope_type, n, cs, cfg%norm_eps, kh, vh)
       call g_attention(g%q, d%kcache, d%vcache, g%att, g%att_out, hd, nh, nkv, pos0 + 1, cfg%max_seq, n, &
                        g%kv_es == 2, layer_window(cfg, l), cfg%attn_softcap)
       call g_matmul(d%wo, g%att_out, g%xb2, n)
-      if (cfg%has_post_norm) call g_rmsnorm(g%xb2, g%xb2, d%post_attn_norm, cfg%dim, cfg%norm_eps, n)
-      call g_add(g%x, g%xb2, cfg%dim * n)
-
-      call g_rmsnorm(g%xb, g%x, d%ffn_norm, cfg%dim, cfg%norm_eps, n)
+      ! x += [post_attn_norm](xb2); xb = RMSNorm(x) * ffn_norm
+      pw = 0
+      if (cfg%has_post_norm) pw = d%post_attn_norm
+      call g_add_rmsnorm(g%x, g%xb2, pw, d%ffn_norm, g%xb, cfg%dim, cfg%norm_eps, n)
+      call keep_xq(.true.)                   ! gate and up share one quantized g%xb
       call g_matmul(d%w_gate, g%xb, g%hb, n)
       call g_matmul(d%w_up,   g%xb, g%hb2, n)
+      call keep_xq(.false.)
       if (cfg%ffn_gelu) then
         call g_geglu(g%hb, g%hb2, cfg%hidden_dim * n)
       else
         call g_swiglu(g%hb, g%hb2, cfg%hidden_dim * n)
       end if
       call g_matmul(d%w_down, g%hb, g%xb2, n)
-      if (cfg%has_post_norm) call g_rmsnorm(g%xb2, g%xb2, d%post_ffn_norm, cfg%dim, cfg%norm_eps, n)
-      call g_add(g%x, g%xb2, cfg%dim * n)
+      ! x += [post_ffn_norm](xb2); xb = RMSNorm(x) * attn_norm of the next layer
+      pw = 0
+      if (cfg%has_post_norm) pw = d%post_ffn_norm
+      nw = 0
+      if (l < cfg%n_layers) nw = g%layers(l + 1)%attn_norm
+      call g_add_rmsnorm(g%x, g%xb2, pw, nw, g%xb, cfg%dim, cfg%norm_eps, n)
     end associate
   end subroutine gpu_layer_forward
 
@@ -1214,7 +1408,7 @@ contains
     integer :: l
     logical :: capture
 
-    capture = have_graphs .and. use_graphs
+    capture = have_graphs .and. use_graphs .and. .not. prof_on   ! events need direct launches
     if (capture) call check(cuStreamBeginCapture(stream, 2_c_int), 'cuStreamBeginCapture')   ! relaxed
     do l = g%first_layer, cfg%n_layers
       call gpu_layer_forward(cfg, g, l, pos, 1)

@@ -840,20 +840,22 @@ contains
     integer,     intent(in)  :: n_in
     real(sp),    intent(in)  :: x(:)
     real(sp),    intent(out) :: y(:)
-    integer      :: j, b, n, jj, p, l, o, xo, nb, is, lo4, hi2, qo, ho, bit
-    real(sp)     :: d, f, av(16)
+    integer      :: j, b, n, jj, p, l, o, xo, nb, is, lo4, hi2, qo, ho
+    real(sp)     :: d, f(0:3), av(16)
+    integer(i8)  :: qv, hv
 
+    ! Branch-free (vectorizes): the hmask bit adds 4 instead of a merge(), and
+    ! each qs / hmask byte is loaded once for its four planes (weights 32 apart).
     nb = n_in / 256
     do concurrent (j = 1:size(q, 2)) default(none) &
-        local(b, n, jj, p, l, o, xo, is, lo4, hi2, qo, ho, bit, d, f, av) shared(q, x, y, nb)
+        local(b, n, jj, p, l, o, xo, is, lo4, hi2, qo, ho, d, f, av, qv, hv) shared(q, x, y, nb)
       av = 0.0_sp
       do b = 0, nb - 1
         o = b * 110
         d = f16_bytes(q(o + 109, j), q(o + 110, j))
         do n = 0, 1
-          do jj = 0, 3
-            bit = 4 * n + jj
-            do p = 0, 1
+          do p = 0, 1
+            do jj = 0, 3
               is = 8 * n + 2 * jj + p
               if (is < 8) then
                 lo4 = iand(u8(q(o + 97 + is, j)), 15_i32)
@@ -861,14 +863,18 @@ contains
                 lo4 = ishft(u8(q(o + 89 + is, j)), -4)
               end if
               hi2 = iand(ishft(u8(q(o + 105 + iand(is, 3), j)), -2 * (is / 4)), 3_i32)
-              f  = d * real(ior(lo4, ishft(hi2, 4)) - 32, sp)
-              xo = b * 256 + n * 128 + 32 * jj + 16 * p
-              qo = o + 32 + 32 * n + 16 * p
-              ho = o + 16 * p
-              do l = 1, 16
-                av(l) = av(l) + f * real(iand(ishft(q(qo + l, j), -2 * jj), 3_i8) - &
-                                         merge(0_i8, 4_i8, btest(q(ho + l, j), bit)), sp) * x(xo + l)
-              end do
+              f(jj) = d * real(ior(lo4, ishft(hi2, 4)) - 32, sp)
+            end do
+            xo = b * 256 + n * 128 + 16 * p
+            qo = o + 32 + 32 * n + 16 * p
+            ho = o + 16 * p
+            do l = 1, 16
+              qv = q(qo + l, j); hv = ishft(q(ho + l, j), -4 * n)
+              av(l) = av(l) &
+                + f(0) * real(iand(qv, 3_i8) + 4_i8 * iand(hv, 1_i8) - 4_i8, sp) * x(xo + l) &
+                + f(1) * real(iand(ishft(qv, -2), 3_i8) + 4_i8 * iand(ishft(hv, -1), 1_i8) - 4_i8, sp) * x(xo + 32 + l) &
+                + f(2) * real(iand(ishft(qv, -4), 3_i8) + 4_i8 * iand(ishft(hv, -2), 1_i8) - 4_i8, sp) * x(xo + 64 + l) &
+                + f(3) * real(iand(ishft(qv, -6), 3_i8) + 4_i8 * iand(ishft(hv, -3), 1_i8) - 4_i8, sp) * x(xo + 96 + l)
             end do
           end do
         end do
@@ -927,19 +933,23 @@ contains
     end do
   end subroutine matmul_f32_rows
 
-  !> Quantized rows (GGML blocks) times a token tile.  Per row: walk the
-  !> blocks, dequantize each into a 256-float stack buffer once, and apply it to
-  !> up to `tile` tokens held in a fixed-size accumulator.
+  !> Quantized rows (GGML blocks) times a token tile, GEMM-style: 4 rows at a
+  !> time are dequantized block by block (256 weights each) into a stack buffer,
+  !> and a 4-row x 4-token micro-kernel applies them to the tile, so each x value
+  !> loaded feeds 4 rows and each weight 4 tokens (16 FMAs per 8 loads; the old
+  !> row-at-a-time loop re-read the whole x tile from L2 for every row).
   pure subroutine matmul_q_rows(q, gtype, n_in, x, y)
     integer(i8), intent(in)    :: q(:,:)
     integer,     intent(in)    :: gtype, n_in
     real(sp),    intent(in)    :: x(:,:)
     real(sp),    intent(inout) :: y(:,:)
-    integer, parameter :: tile = 32
-    real(sp) :: tmp(qk_max), acc(tile)
-    integer  :: j, t0, nt, t, b, i, bs, bb, nb, xo, n_tok
+    integer, parameter :: tile = 32, nr = 4
+    real(sp) :: tmp(qk_max, nr), acc(nr, tile)
+    real(sp) :: a11, a12, a13, a14, a21, a22, a23, a24, a31, a32, a33, a34, a41, a42, a43, a44
+    real(sp) :: w1, w2, w3, w4, x1, x2, x3, x4
+    integer  :: jg, j0, mr, r, t0, nt, t, b, i, bs, bb, nb, xo, n_tok, n_row, c1
 
-    n_tok = size(x, 2)
+    n_tok = size(x, 2); n_row = size(q, 2)
     bs = ggml_block_elems(gtype); bb = ggml_block_bytes(gtype)
     ! Small blocks (F16/BF16 elements, 32-weight blocks): dequantize 256 weights
     ! per call so the per-call overhead is amortised like the K-quants.
@@ -949,21 +959,58 @@ contains
       bs = 32; bb = 64
     end if
     nb = n_in / bs
-    do concurrent (j = 1:size(q, 2)) default(none) &
-        local(tmp, acc, t0, nt, t, b, i, xo) shared(q, x, y, gtype, n_tok, bs, bb, nb)
+    do concurrent (jg = 0:(n_row - 1) / nr) default(none) &
+        local(j0, mr, r, tmp, acc, t0, nt, t, b, i, xo, c1, w1, w2, w3, w4, x1, x2, x3, x4, &
+              a11, a12, a13, a14, a21, a22, a23, a24, a31, a32, a33, a34, a41, a42, a43, a44) &
+        shared(q, x, y, gtype, n_tok, n_row, bs, bb, nb)
+      j0 = jg * nr + 1
+      mr = min(nr, n_row - j0 + 1)
       do t0 = 1, n_tok, tile
         nt = min(tile, n_tok - t0 + 1)
-        acc(1:nt) = 0.0_sp
+        acc(:, 1:nt) = 0.0_sp
         do b = 0, nb - 1
-          call dequant_row(q(b * bb + 1:(b + 1) * bb, j), gtype, bs, tmp(1:bs))
+          do r = 1, nr
+            if (r <= mr) then
+              call dequant_row(q(b * bb + 1:(b + 1) * bb, j0 + r - 1), gtype, bs, tmp(1:bs, r))
+            else
+              tmp(1:bs, r) = 0.0_sp
+            end if
+          end do
           xo = b * bs
-          do t = 1, nt
+          do t = 1, nt - 3, 4
+            c1 = t0 + t - 1
+            a11 = 0; a12 = 0; a13 = 0; a14 = 0; a21 = 0; a22 = 0; a23 = 0; a24 = 0
+            a31 = 0; a32 = 0; a33 = 0; a34 = 0; a41 = 0; a42 = 0; a43 = 0; a44 = 0
             do i = 1, bs
-              acc(t) = acc(t) + tmp(i) * x(xo + i, t0 + t - 1)
+              w1 = tmp(i, 1); w2 = tmp(i, 2); w3 = tmp(i, 3); w4 = tmp(i, 4)
+              x1 = x(xo + i, c1); x2 = x(xo + i, c1 + 1); x3 = x(xo + i, c1 + 2); x4 = x(xo + i, c1 + 3)
+              a11 = a11 + w1 * x1; a12 = a12 + w1 * x2; a13 = a13 + w1 * x3; a14 = a14 + w1 * x4
+              a21 = a21 + w2 * x1; a22 = a22 + w2 * x2; a23 = a23 + w2 * x3; a24 = a24 + w2 * x4
+              a31 = a31 + w3 * x1; a32 = a32 + w3 * x2; a33 = a33 + w3 * x3; a34 = a34 + w3 * x4
+              a41 = a41 + w4 * x1; a42 = a42 + w4 * x2; a43 = a43 + w4 * x3; a44 = a44 + w4 * x4
             end do
+            acc(1, t) = acc(1, t) + a11; acc(1, t + 1) = acc(1, t + 1) + a12
+            acc(1, t + 2) = acc(1, t + 2) + a13; acc(1, t + 3) = acc(1, t + 3) + a14
+            acc(2, t) = acc(2, t) + a21; acc(2, t + 1) = acc(2, t + 1) + a22
+            acc(2, t + 2) = acc(2, t + 2) + a23; acc(2, t + 3) = acc(2, t + 3) + a24
+            acc(3, t) = acc(3, t) + a31; acc(3, t + 1) = acc(3, t + 1) + a32
+            acc(3, t + 2) = acc(3, t + 2) + a33; acc(3, t + 3) = acc(3, t + 3) + a34
+            acc(4, t) = acc(4, t) + a41; acc(4, t + 1) = acc(4, t + 1) + a42
+            acc(4, t + 2) = acc(4, t + 2) + a43; acc(4, t + 3) = acc(4, t + 3) + a44
+          end do
+          do t = nt - mod(nt, 4) + 1, nt                ! leftover tokens
+            c1 = t0 + t - 1
+            a11 = 0; a21 = 0; a31 = 0; a41 = 0
+            do i = 1, bs
+              x1 = x(xo + i, c1)
+              a11 = a11 + tmp(i, 1) * x1; a21 = a21 + tmp(i, 2) * x1
+              a31 = a31 + tmp(i, 3) * x1; a41 = a41 + tmp(i, 4) * x1
+            end do
+            acc(1, t) = acc(1, t) + a11; acc(2, t) = acc(2, t) + a21
+            acc(3, t) = acc(3, t) + a31; acc(4, t) = acc(4, t) + a41
           end do
         end do
-        y(j, t0:t0 + nt - 1) = acc(1:nt)
+        y(j0:j0 + mr - 1, t0:t0 + nt - 1) = acc(1:mr, 1:nt)
       end do
     end do
   end subroutine matmul_q_rows

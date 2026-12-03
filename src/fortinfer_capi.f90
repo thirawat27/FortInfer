@@ -21,7 +21,7 @@ module fortinfer_capi
   use fortinfer_tokenizer
   use fortinfer_transformer
   use fortinfer_sampler
-  use fortinfer_cuda, only: gpu_model_t, gpu_init, gpu_offload, gpu_device_name, gpu_free, gpu_has_tc
+  use fortinfer_cuda, only: gpu_model_t, gpu_init, gpu_offload, gpu_device_name, gpu_free, gpu_has_tc, gpu_profile_report
   implicit none
   private
 
@@ -221,6 +221,7 @@ contains
       end do
     end if
     call system_clock(t1)
+    call gpu_profile_report('prompt')
 
     pos = p0 + np
     prev = ids(np)
@@ -240,6 +241,7 @@ contains
       prev = next
     end do
     call system_clock(t2)
+    call gpu_profile_report('generation')
     e%n_past = pos                       ! positions 0..pos-1 are in the cache
     stats%prefill_seconds = real(t1 - t0, dp) / real(rate, dp)
     stats%decode_seconds  = real(t2 - t1, dp) / real(rate, dp)

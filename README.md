@@ -18,18 +18,20 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
 ```
 
 FortInfer runs the same GGUF files as llama.cpp. It decodes on an NVIDIA GPU at
-**74–90 % of llama.cpp's speed**, and every line of the engine is Fortran:
-the GGUF parser, the tokenizers, the quantized kernels, the sampler, and the
-CUDA driver-API host code that launches hand-written tensor-core kernels.
+**76–96 % of llama.cpp's speed** (91 % on average), and every line of the
+engine is Fortran: the GGUF parser, the tokenizers, the quantized kernels,
+the sampler, and the CUDA driver-API host code that launches hand-written
+tensor-core kernels.
 
 ## Why FortInfer?
 
 - **Single static binary.** Copy `fortinfer.exe` (or `fortinfer`) anywhere and
   run it. No Python, no CUDA runtime, no DLLs. The NVIDIA driver is loaded at
   run time, so the same binary falls back to the CPU on machines without one.
-- **Close to llama.cpp on the GPU.** Decode runs at 74–90 % of llama.cpp and
-  prompt processing reaches 6,900–10,200 tok/s (48–75 % of llama.cpp) on a
-  laptop RTX 4050.
+- **Close to llama.cpp, and ahead in places.** On a laptop RTX 4050, GPU
+  decode runs at 76–96 % of llama.cpp and prompt processing at 46–80 %
+  (Qwen3: 5,900–9,200 tok/s; Gemma 3 270M: 19,500 tok/s). CPU prompt
+  processing is faster than llama.cpp for F16, Q4_1, Q5_1 and Q8_0.
 - **Real tensor-core kernels.** The int8 `mma.sync` MMQ mat-mul covers all 10
   quant types, the f16/bf16 tensor-core mat-mul covers F16/BF16, and
   FlashAttention-2-style prefill attention runs on tensor cores. Decode runs
@@ -87,74 +89,83 @@ Qwen3-0.6B in every quant type and Gemma 3 270M. Workload: 252-token prompt,
 64 greedy tokens. llama.cpp build aa75ff3 (CUDA) ran on the same machine with
 the same GGUF files, back to back with FortInfer. **%** is FortInfer as a share
 of llama.cpp. Raw runs and the method are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) (measured 2026-12-03).
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) (measured 2026-12-03, afternoon round).
 
 | | FortInfer vs llama.cpp |
 |---|---|
-| GPU decode | **74–90 %** |
-| GPU prompt (Qwen3) | **48–75 %** |
-| CPU decode | 27–81 % |
-| CPU prompt | 27–79 % |
+| GPU decode | **91 %** mean (76–96 %, F16 130 %\*) |
+| GPU prompt | **67 %** mean (46–80 %, F16 119 %\*) |
+| CPU decode | 52 % mean (30–100 %) |
+| CPU prompt | **83 %** mean (35–142 %) |
+
+\* llama.cpp's F16 GPU run was unusually slow that afternoon; in the morning
+round F16 was 75 % (prompt) and 90 % (decode). Morning means were
+79 / 56 / 47 / 47 %; the changes between the rounds are listed in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#what-changed-between-the-rounds).
 
 ### Head-to-head scoreboard
 
 Each cell is FortInfer's speed as a share of llama.cpp (100 % = equal).
-🟢 ≥ 80 % · 🟡 60–79 % · 🟠 40–59 % · 🔴 < 40 %. llama.cpp is faster in all
-48 cells. "Average" is the plain mean of the four columns, used here only to
-rank the models.
+🟢 ≥ 80 % · 🟡 60–79 % · 🟠 40–59 % · 🔴 < 40 %. Bold cells are where FortInfer
+was as fast or faster (7 of 48). "Average" is the plain mean of the four
+columns, used here only to rank the models.
 
 | Model | GPU decode | GPU prompt | CPU decode | CPU prompt | **Average** |
 |---|:---:|:---:|:---:|:---:|:---:|
-| Qwen3 F16 | 🟢 90 % | 🟡 75 % | 🟡 64 % | 🟡 73 % | **76 %** |
-| Qwen3 Q8_0 | 🟢 80 % | 🟠 53 % | 🟢 80 % | 🟠 55 % | **67 %** |
-| Qwen3 Q4_1 | 🟢 80 % | 🟠 50 % | 🔴 36 % | 🟡 74 % | **60 %** |
-| Qwen3 Q5_1 | 🟡 77 % | 🟠 48 % | 🔴 36 % | 🟡 79 % | **60 %** |
-| Qwen3 Q5_0 | 🟡 78 % | 🟡 61 % | 🔴 38 % | 🟠 48 % | **56 %** |
-| Qwen3 Q4_0 | 🟢 81 % | 🟡 64 % | 🟠 40 % | 🔴 38 % | **56 %** |
-| Qwen3 Q5_K_M | 🟡 77 % | 🟠 55 % | 🟠 45 % | 🔴 36 % | **53 %** |
-| Qwen3 Q6_K | 🟡 79 % | 🟡 70 % | 🔴 35 % | 🔴 27 % | **53 %** |
-| Qwen3 Q4_K_M | 🟡 77 % | 🟠 56 % | 🟠 50 % | 🔴 27 % | **53 %** |
-| Gemma 3 270M Q8_0 | 🟡 78 % | 🔴 13 % | 🟢 81 % | 🔴 37 % | **52 %** |
-| Qwen3 Q3_K_M | 🟡 79 % | 🟡 63 % | 🔴 29 % | 🔴 37 % | **52 %** |
-| Qwen3 Q2_K | 🟡 74 % | 🟡 64 % | 🔴 27 % | 🔴 37 % | **51 %** |
-| **Mean** | **79 %** | **56 %** | **47 %** | **47 %** | **57 %** |
+| Qwen3 F16 | **🟢 130 %\*** | **🟢 119 %\*** | 🟢 85 % | **🟢 132 %** | **116 %** |
+| Gemma 3 270M Q8_0 | 🟢 96 % | 🟡 80 % | **🟢 100 %** | 🟡 69 % | **86 %** |
+| Qwen3 Q8_0 | 🟢 92 % | 🟠 55 % | 🟡 72 % | **🟢 107 %** | **82 %** |
+| Qwen3 Q5_1 | 🟢 87 % | 🟠 47 % | 🟠 41 % | **🟢 142 %** | **79 %** |
+| Qwen3 Q4_1 | 🟢 85 % | 🟠 46 % | 🟠 48 % | **🟢 135 %** | **79 %** |
+| Qwen3 Q4_0 | 🟢 94 % | 🟡 71 % | 🔴 40 % | 🟡 63 % | **67 %** |
+| Qwen3 Q2_K | 🟡 76 % | 🟡 65 % | 🟠 42 % | 🟢 85 % | **67 %** |
+| Qwen3 Q5_K_M | 🟢 84 % | 🟠 56 % | 🟠 52 % | 🟠 59 % | **63 %** |
+| Qwen3 Q3_K_M | 🟢 81 % | 🟡 69 % | 🔴 37 % | 🟠 56 % | **60 %** |
+| Qwen3 Q5_0 | 🟢 87 % | 🟡 62 % | 🔴 30 % | 🟡 62 % | **60 %** |
+| Qwen3 Q4_K_M | 🟢 90 % | 🟡 61 % | 🔴 40 % | 🟠 46 % | **59 %** |
+| Qwen3 Q6_K | 🟢 90 % | 🟡 70 % | 🔴 34 % | 🔴 35 % | **57 %** |
+| **Mean** | **91 %** | **67 %** | **52 %** | **83 %** | **73 %** |
 
 ### GPU (`-ngl -1`; llama.cpp `-ngl 99`)
 
 | Model | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
 |---|---:|---:|---:|---:|
-| Qwen3 F16 | 9,493 | **75 %** | 114.7 | **90 %** |
-| Qwen3 Q2_K | 7,971 | 64 % | 215.6 | 74 % |
-| Qwen3 Q3_K_M | 9,287 | 63 % | 200.9 | 79 % |
-| Qwen3 Q4_0 | 10,200 | 64 % | 231.1 | 81 % |
-| Qwen3 Q4_1 | 7,453 | 50 % | 226.1 | 80 % |
-| Qwen3 Q4_K_M | 8,756 | 56 % | 211.6 | 77 % |
-| Qwen3 Q5_0 | 9,440 | 61 % | 205.9 | 78 % |
-| Qwen3 Q5_1 | 6,893 | 48 % | 199.7 | 77 % |
-| Qwen3 Q5_K_M | 8,492 | 55 % | 190.2 | 77 % |
-| Qwen3 Q6_K | 9,751 | 70 % | 188.1 | 79 % |
-| Qwen3 Q8_0 | 8,027 | 53 % | 163.9 | 80 % |
-| Gemma 3 270M Q8_0 | 3,977 | 13 % | 289.6 | 78 % |
+| Qwen3 F16 | 9,216 | **119 %**\* | 114.9 | **130 %**\* |
+| Qwen3 Q2_K | 6,634 | 65 % | 174.5 | 76 % |
+| Qwen3 Q3_K_M | 8,928 | 69 % | 183.1 | 81 % |
+| Qwen3 Q4_0 | 8,723 | 71 % | 231.8 | 94 % |
+| Qwen3 Q4_1 | 6,591 | 46 % | 221.3 | 85 % |
+| Qwen3 Q4_K_M | 8,780 | 61 % | 211.5 | 90 % |
+| Qwen3 Q5_0 | 8,947 | 62 % | 182.5 | 87 % |
+| Qwen3 Q5_1 | 6,076 | 47 % | 205.1 | 87 % |
+| Qwen3 Q5_K_M | 5,906 | 56 % | 141.8 | 84 % |
+| Qwen3 Q6_K | 6,745 | 70 % | 141.8 | 90 % |
+| Qwen3 Q8_0 | 7,491 | 55 % | 155.0 | 92 % |
+| Gemma 3 270M Q8_0 | 19,523 | 80 % | 284.4 | 96 % |
 
-Prompt speed went up 2–15× in the latest work: register prefetch in the int8
-tensor-core MMQ, a new f16/bf16 tensor-core mat-mul (F16: 616 → 9,493 tok/s),
-and a 512-token prefill batch. Gemma 3 prefill is still slow because its
-head_dim 256 falls back to FP32 attention tiles.
+Between the two rounds: Gemma 3 prefill went from 3,977 to 19,523 tok/s
+(13 % → 80 %). Its 640-wide hidden size is not a multiple of 256, so every
+mat-mul had fallen back to FP32; the int8 tensor-core mat-mul now accepts any
+width that is a multiple of 32, and head_dim-256 attention runs on tensor
+cores. Decode gained from llama.cpp-style kernel fusion (QK-norm + RoPE + KV
+store, residual-add + RMSNorm) and a warp-parallel decode attention kernel.
 
 ### CPU only (`-ngl 0`; llama.cpp `-dev none -t 12`)
 
 | Model | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
 |---|---:|---:|---:|---:|
-| Qwen3 F16 | 190 | 73 % | 19.0 | 64 % |
-| Qwen3 Q4_0 | 203 | 38 % | 32.5 | 40 % |
-| Qwen3 Q4_K_M | 210 | 27 % | 43.3 | 50 % |
-| Qwen3 Q5_1 | 165 | **79 %** | 25.4 | 36 % |
-| Qwen3 Q8_0 | 208 | 55 % | 44.3 | **80 %** |
-| Gemma 3 270M Q8_0 | 473 | 37 % | 86.0 | **81 %** |
+| Qwen3 F16 | 362 | **132 %** | 30.3 | 85 % |
+| Qwen3 Q4_0 | 356 | 63 % | 40.2 | 40 % |
+| Qwen3 Q4_K_M | 376 | 46 % | 39.1 | 40 % |
+| Qwen3 Q5_1 | 250 | **142 %** | 26.4 | 41 % |
+| Qwen3 Q8_0 | 328 | **107 %** | 32.5 | 72 % |
+| Gemma 3 270M Q8_0 | 888 | 69 % | 89.3 | **100 %** |
 
-All 12 models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The machine's
-CPU ran slower that day for both engines (llama.cpp Q8_0 decode 56 tok/s
-against 76 a day earlier), so compare the ratios.
+All 12 models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). CPU prompt
+speed rose 47 % → 83 % of llama.cpp with a register-blocked GEMM micro-kernel
+and OpenMP over the per-token glue. CPU decode of the K-quants is the largest
+remaining gap: llama.cpp uses int8 activations with AVX-512 VNNI dot products,
+which gfortran does not generate.
 
 ### Long context (Qwen3-0.6B Q8_0, GPU, fp16 KV)
 
@@ -366,8 +377,8 @@ installer/fortinfer.iss       Windows installer (Inno Setup)
   27B (different attention scale), Phi, MoE and multimodal models are not
   supported yet.
 - **Quantization:** IQ* types are not supported.
-- **Speed:** GPU prefill is at 48–75 % of llama.cpp (Gemma 3: 13 %, no
-  head_dim-256 tensor-core attention yet) and CPU is at 27–81 %.
+- **Speed:** GPU prefill is at 46–80 % of llama.cpp and CPU decode at
+  30–100 % (K-quants weakest: no int8/VNNI activation path on the CPU yet).
   Closing these gaps is the main focus.
 - **RoPE:** YaRN and LongRoPE scaling are not implemented (linear scaling is).
 - **Context shift** forgets the dropped tokens; there is no summarisation.

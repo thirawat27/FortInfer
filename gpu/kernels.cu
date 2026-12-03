@@ -140,6 +140,11 @@ __device__ __forceinline__ float dq(const u8* row, int type, int i) {
     return 0.0f;
 }
 
+__device__ __forceinline__ unsigned ld32_u16(const u8* p) {    // 2-byte aligned 32-bit load
+    const unsigned short* s = reinterpret_cast<const unsigned short*>(p);
+    return (unsigned)s[0] | ((unsigned)s[1] << 16);
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return v;
@@ -626,10 +631,6 @@ extern "C" __global__ void fi_quantize_q8(const float* X, i8* Xq, float2* Xd, in
     if (lane == 0) Xd[blk] = make_float2(d, sum);
 }
 
-__device__ __forceinline__ unsigned ld32_u16(const u8* p) {    // 2-byte aligned 32-bit load
-    const unsigned short* s = reinterpret_cast<const unsigned short*>(p);
-    return (unsigned)s[0] | ((unsigned)s[1] << 16);
-}
 
 #define MQ_T    16
 #define MQ_RPW  4
@@ -853,7 +854,8 @@ fi_mmq_q6k(const u8* W, long long row_bytes, int n_in, int n_out,
 // scale per 32 inputs chain the two k16 mma of a 32-input slice in int32 and
 // rescale once by scale(row) * dx(token); Q2_K/Q3_K/Q6_K (per-16 scales)
 // rescale every k16 slice.  The min terms are subtracted once per 32 inputs.
-//   Launch: grid (ceil(n_out/64), ceil(ntok/TOK)), block 128.  n_in % 256 == 0.
+//   Launch: grid (ceil(n_out/64), ceil(ntok/TOK)), block 128.  n_in % 256 == 0
+//   (Q8_0 and Q4_0..Q5_1: n_in % 32 == 0).
 // In the compute_61 PTX the body is empty; the host only launches it on sm_80+.
 #define TC_ROWS 64
 #define TC_TOK(KIND) ((KIND) == 2 ? 32 : 64)      // tokens per block
@@ -890,6 +892,8 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
     constexpr int TOK = TC_TOK(KIND), NJ = TOK / 8;
     constexpr bool PER32 = !(KIND == 2 || KIND == 3 || KIND == 6);
     constexpr bool HASMIN = KIND == 4 || KIND == 5 || KIND == 41 || KIND == 51;
+    constexpr bool B32 = KIND == 8 || KIND >= 40;       // 32-weight blocks: n_in % 32 suffices
+    constexpr int ROWS = TC_ROWS, NT = 128;
     __shared__ __align__(16) int    ws[TC_ROWS][TC_LD];
     __shared__ float                wd[TC_ROWS][16];    // scale per 16 inputs
     __shared__ float                wm[TC_ROWS][8];     // min per 32 inputs (K-quants with mins)
@@ -899,8 +903,11 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
     __shared__ int                  xs16[KIND == 2 ? TOK : 1][16];       // Q2_K: sum of int8 x per 16
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3;
-    const int row0 = blockIdx.x * TC_ROWS, t0 = blockIdx.y * TOK;
-    const int nt = min(TOK, ntok - t0), nsb = n_in / 256, nint = n_in / 4, nblk = n_in / 32;
+    const int row0 = blockIdx.x * ROWS, t0 = blockIdx.y * TOK;
+    // B32 types: the last 256-input step may be partial (e.g. n_in = 640); its
+    // missing 32-blocks are zero in both W and X, so they add nothing.
+    const int nint = n_in / 4, nblk = n_in / 32;
+    const int nt = min(TOK, ntok - t0), nsb = B32 ? (nblk + 7) / 8 : n_in / 256;
     const int dr = tid >> 1, dh = tid & 1;            // decoder: row, half of the super-block
     const u8* wrow = W + (long long)min(row0 + dr, n_out - 1) * row_bytes;
     float acc[NJ][4];
@@ -911,20 +918,21 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
 
     // X of the next super-block is prefetched into registers while the current
     // one is decoded and multiplied (hides the global-load latency).
-    constexpr int XPT = TOK * 64 / 128, DPT = TOK * 8 / 128;
+    constexpr int XPT = TOK * 64 / NT, DPT = TOK * 8 / NT > 0 ? TOK * 8 / NT : 1;
     int xr[XPT];
     float2 dq[DPT];
     const int* Xi = reinterpret_cast<const int*>(Xq);
     auto load_x = [&](int bb) {
 #pragma unroll
         for (int k = 0; k < XPT; ++k) {
-            int idx = tid + 128 * k, t = idx >> 6, i = idx & 63;
-            xr[k] = t < nt ? Xi[(long long)(t0 + t) * nint + bb * 64 + i] : 0;
+            int idx = tid + NT * k, t = idx >> 6, i = idx & 63;
+            xr[k] = (t < nt && bb * 64 + i < nint) ? Xi[(long long)(t0 + t) * nint + bb * 64 + i] : 0;
         }
 #pragma unroll
         for (int k = 0; k < DPT; ++k) {
-            int idx = tid + 128 * k, t = idx >> 3, j = idx & 7;
-            dq[k] = t < nt ? Xd[(long long)(t0 + t) * nblk + bb * 8 + j] : make_float2(0.0f, 0.0f);
+            int idx = tid + NT * k, t = idx >> 3, j = idx & 7;
+            dq[k] = (idx < TOK * 8 && t < nt && bb * 8 + j < nblk) ? Xd[(long long)(t0 + t) * nblk + bb * 8 + j]
+                                                  : make_float2(0.0f, 0.0f);
         }
     };
     load_x(0);
@@ -934,13 +942,13 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
         // ---- stage X: TOK tokens x 64 ints, and (dx, sum) of 8 blocks
 #pragma unroll
         for (int k = 0; k < XPT; ++k) {
-            int idx = tid + 128 * k;
+            int idx = tid + NT * k;
             xs[idx >> 6][idx & 63] = xr[k];
         }
 #pragma unroll
         for (int k = 0; k < DPT; ++k) {
-            int idx = tid + 128 * k;
-            xd[idx >> 3][idx & 7] = dq[k];
+            int idx = tid + NT * k;
+            if (idx < TOK * 8) xd[idx >> 3][idx & 7] = dq[k];
         }
         if (b + 1 < nsb) load_x(b + 1);
         if (KIND == 2) {                                 // per-16 sums of the int8 activations
@@ -997,11 +1005,12 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 int blk = 4 * dh + q;
-                const u8* bp = wrow + (long long)(b * 8 + blk) * 34;
-                float d = h2f(rd16(bp));
+                bool in = b * 8 + blk < nblk;
+                const u8* bp = wrow + (long long)(in ? b * 8 + blk : 0) * 34;
+                float d = in ? h2f(rd16(bp)) : 0.0f;
                 wd[dr][2 * blk] = d; wd[dr][2 * blk + 1] = d; wm[dr][blk] = 0.0f;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) ws[dr][blk * 8 + k] = (int)ld32_u16(bp + 2 + 4 * k);
+                for (int k = 0; k < 8; ++k) ws[dr][blk * 8 + k] = in ? (int)ld32_u16(bp + 2 + 4 * k) : 0;
             }
         } else if (KIND == 40 || KIND == 41 || KIND == 50 || KIND == 51) {
             // 32-weight blocks: d (f16) [, m (f16)] [, qh (u32)], qs[16]; low nibbles are
@@ -1012,10 +1021,11 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 int blk = 4 * dh + q;
-                const u8* bp = wrow + (long long)(b * 8 + blk) * BB;
-                float d = h2f(rd16(bp));
+                bool in = b * 8 + blk < nblk;
+                const u8* bp = wrow + (long long)(in ? b * 8 + blk : 0) * BB;
+                float d = in ? h2f(rd16(bp)) : 0.0f;
                 wd[dr][2 * blk] = d; wd[dr][2 * blk + 1] = d;
-                wm[dr][blk] = (KIND == 41 || KIND == 51) ? -h2f(rd16(bp + 2)) : 0.0f;
+                wm[dr][blk] = (in && (KIND == 41 || KIND == 51)) ? -h2f(rd16(bp + 2)) : 0.0f;
                 unsigned qh = (KIND == 50 || KIND == 51) ? ld32_u16(bp + OQH) : 0u;
                 const unsigned M4 = 0x0F0F0F0Fu;
 #pragma unroll
@@ -1028,8 +1038,8 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
                     }
                     if (KIND == 40) { lo = __vsub4(lo, 0x08080808u); hi = __vsub4(hi, 0x08080808u); }
                     if (KIND == 50) { lo = __vsub4(lo, 0x10101010u); hi = __vsub4(hi, 0x10101010u); }
-                    ws[dr][blk * 8 + k] = (int)lo;
-                    ws[dr][blk * 8 + 4 + k] = (int)hi;
+                    ws[dr][blk * 8 + k] = in ? (int)lo : 0;
+                    ws[dr][blk * 8 + 4 + k] = in ? (int)hi : 0;
                 }
             }
         } else if (KIND == 6) {
@@ -1159,12 +1169,7 @@ __device__ __forceinline__ void tc_generic(const u8* W, long long row_bytes, int
 #endif
 }
 
-#define TC_KERNEL(NAME, KIND)                                                              \
-extern "C" __global__ void __launch_bounds__(128)                                         \
-NAME(const u8* W, long long row_bytes, int n_in, int n_out,                               \
-     const i8* Xq, const float2* Xd, float* Y, int ntok) {                                 \
-    tc_generic<KIND>(W, row_bytes, n_in, n_out, Xq, Xd, Y, ntok);                          \
-}
+#define TC_KERNEL(NAME, KIND)                                                              extern "C" __global__ void __launch_bounds__(128)                                         NAME(const u8* W, long long row_bytes, int n_in, int n_out,                                    const i8* Xq, const float2* Xd, float* Y, int ntok) {                                     tc_generic<KIND>(W, row_bytes, n_in, n_out, Xq, Xd, Y, ntok);                          }
 TC_KERNEL(fi_tc_q2k, 2)
 TC_KERNEL(fi_tc_q3k, 3)
 TC_KERNEL(fi_tc_q4k, 4)
@@ -1294,6 +1299,78 @@ extern "C" __global__ void fi_store_h(const float* src, unsigned short* dst, int
     if (i < n) dst[i] = f2h(src[i]);
 }
 
+// ---- fused per-layer glue (fewer launches per decode step, as llama.cpp fuses) ----
+// After the Q/K/V projections, one kernel per layer instead of up to six:
+// per-head RMSNorm of Q and K (qn / kn, NULL = none), RoPE from the cs table,
+// and for an fp16 cache the fp16 stores of K (kh) and V (vh, NULL = fp32 cache).
+// Same arithmetic, in the same order, as fi_rmsnorm_heads + fi_rope_cs + fi_store_h.
+//   grid (nh + nkv [+ nkv when vh], ntok), block 128; hd <= 512.
+extern "C" __global__ void fi_qkv_post(float* q, float* k, const float* v, const float* qn, const float* kn,
+                                       int hd, int nh, int nkv, int n_rot, int neox, const float* cs, float eps,
+                                       unsigned short* kh, unsigned short* vh) {
+    __shared__ float sh[512];
+    int hx = blockIdx.x, tok = blockIdx.y;
+    if (hx >= nh + nkv) {                           // V head: fp16 store only
+        long long o = ((long long)tok * nkv + (hx - nh - nkv)) * hd;
+        for (int i = threadIdx.x; i < hd; i += blockDim.x) vh[o + i] = f2h(v[o + i]);
+        return;
+    }
+    bool isq = hx < nh;
+    long long o = isq ? ((long long)tok * nh + hx) * hd : ((long long)tok * nkv + (hx - nh)) * hd;
+    float* p = (isq ? q : k) + o;
+    const float* w = isq ? qn : kn;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) sh[i] = p[i];
+    if (w) {
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < hd; i += blockDim.x) ss += sh[i] * sh[i];
+        ss = block_reduce(ss, 0);
+        float inv = rsqrtf(ss / (float)hd + eps);
+        for (int i = threadIdx.x; i < hd; i += blockDim.x) sh[i] = w[i] * (sh[i] * inv);
+    }
+    __syncthreads();
+    int half = n_rot / 2;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        const float* e = cs + 2 * (tok * half + i);
+        float c = e[0], sn = e[1];
+        int i0 = neox ? i : 2 * i, i1 = neox ? i + half : 2 * i + 1;
+        float a = sh[i0], b = sh[i1];
+        sh[i0] = a * c - b * sn;
+        sh[i1] = a * sn + b * c;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        p[i] = sh[i];
+        if (!isq && kh) kh[o + i] = f2h(sh[i]);
+    }
+}
+
+// Residual add fused with the next RMSNorm:  [r = pw * r / rms(r)]  (post-norm
+// models, pw != NULL);  x += r;  out = w * x / rms(x)  (w == NULL: add only).
+// One block per token column.  Launch: grid ntok, block 1024.
+extern "C" __global__ void fi_add_rmsnorm(float* x, const float* r, const float* pw, const float* w,
+                                          float* out, int n, float eps) {
+    x += (long long)blockIdx.x * n;
+    r += (long long)blockIdx.x * n;
+    out += (long long)blockIdx.x * n;
+    float inv2 = 1.0f;
+    if (pw) {
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) ss += r[i] * r[i];
+        ss = block_reduce(ss, 0);
+        inv2 = rsqrtf(ss / (float)n + eps);
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float a = x[i] + (pw ? pw[i] * (r[i] * inv2) : r[i]);
+        x[i] = a;
+        ss += a * a;
+    }
+    if (!w) return;
+    ss = block_reduce(ss, 0);
+    float inv = rsqrtf(ss / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = w[i] * (x[i] * inv);
+}
+
 // Causal GQA attention, flash-decoding style (split-K + online softmax).
 // Query token k sees cache positions 0 .. n_pos0 + k - 1, cut into chunks of
 // ATT_CHUNK positions that run as independent blocks, so a long context is
@@ -1406,6 +1483,140 @@ extern "C" __global__ void fi_attn_part_h(const float* q, const unsigned short* 
                                           float* part, int hd, int nh, int nkv, int n_pos0, int nchunk_max,
                                           int gb, int chunk, int win, float cap) {
     attn_part(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk, win, cap);
+}
+
+// Decode attention for head_dim 64 / 128 / 256 (flash-attn "vec" style, as in
+// llama.cpp): lane owns D = HD/32 consecutive dims, loaded as one vector; each
+// of the 4 warps walks every 4th position of the chunk with its own online
+// softmax (no block-wide reductions per position), and the warps merge once
+// at the end.  Same grid and partial format as fi_attn_part; block 128.
+template <int D> __device__ __forceinline__ void ld_row(const float* p, float* r) {
+    if (D == 2) { float2 a = *reinterpret_cast<const float2*>(p); r[0] = a.x; r[1] = a.y; }
+    else {
+#pragma unroll
+        for (int e = 0; e < D; e += 4) {
+            float4 a = *reinterpret_cast<const float4*>(p + e);
+            r[e] = a.x; r[e + 1] = a.y; r[e + 2] = a.z; r[e + 3] = a.w;
+        }
+    }
+}
+template <int D> __device__ __forceinline__ void ld_row(const unsigned short* p, float* r) {
+    unsigned w[D / 2];
+    if (D == 2) w[0] = *reinterpret_cast<const unsigned*>(p);
+    else if (D == 4) { uint2 a = *reinterpret_cast<const uint2*>(p); w[0] = a.x; w[1] = a.y; }
+    else {
+#pragma unroll
+        for (int e = 0; e < D / 8; ++e) {
+            uint4 a = *reinterpret_cast<const uint4*>(p + 8 * e);
+            w[4 * e] = a.x; w[4 * e + 1] = a.y; w[4 * e + 2] = a.z; w[4 * e + 3] = a.w;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e < D / 2; ++e) { r[2 * e] = h2f(w[e] & 0xFFFFu); r[2 * e + 1] = h2f(w[e] >> 16); }
+}
+
+#define AD_WARPS 4
+template <int HD, typename T>
+__device__ void attn_dec(const float* q, const T* kc, const T* vc, float* part,
+                         int nh, int nkv, int n_pos, int nchunk_max, int gb, int chunk, int win, float cap,
+                         float* smem) {
+    constexpr int D = HD / 32;
+    float (*sm_m)[ATT_GMAX] = reinterpret_cast<float (*)[ATT_GMAX]>(smem);
+    float (*sm_l)[ATT_GMAX] = reinterpret_cast<float (*)[ATT_GMAX]>(smem + AD_WARPS * ATT_GMAX);
+    float (*sm_a)[ATT_GMAX][HD] = reinterpret_cast<float (*)[ATT_GMAX][HD]>(smem + 2 * AD_WARPS * ATT_GMAX);
+    int c = blockIdx.x, h0 = blockIdx.y * gb;
+    int t0 = c * chunk;
+    if (t0 >= n_pos) return;
+    int nt = min(chunk, n_pos - t0);
+    int lo = win > 0 ? n_pos - win : 0;
+    if (t0 + nt <= lo) {                            // chunk entirely outside the window: empty partial
+        for (int j = 0; j < gb; ++j) {
+            float* P = part + ((long long)(h0 + j) * nchunk_max + c) * (HD + 2);
+            for (int d = threadIdx.x; d < HD + 2; d += blockDim.x) P[d] = d == 0 ? -3.402823e38f : 0.0f;
+        }
+        return;
+    }
+    int g = h0 / (nh / nkv);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float scale = rsqrtf((float)HD);
+    float qr[ATT_GMAX][D], acc[ATT_GMAX][D], m[ATT_GMAX], l[ATT_GMAX];
+#pragma unroll
+    for (int j = 0; j < ATT_GMAX; ++j) {
+        m[j] = -3.402823e38f; l[j] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < D; ++e) { acc[j][e] = 0.0f; qr[j][e] = 0.0f; }
+        if (j < gb) {
+            ld_row<D>(q + (long long)(h0 + j) * HD + lane * D, qr[j]);
+#pragma unroll
+            for (int e = 0; e < D; ++e) qr[j][e] *= scale;
+        }
+    }
+    for (int i = max(warp, ((lo - t0 + AD_WARPS - 1 - warp) / AD_WARPS) * AD_WARPS + warp); i < nt; i += AD_WARPS) {
+        long long off = ((long long)(t0 + i) * nkv + g) * HD + lane * D;
+        float kr[D], vr[D];
+        ld_row<D>(kc + off, kr);
+        ld_row<D>(vc + off, vr);
+#pragma unroll
+        for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) {
+            float s = 0.0f;
+#pragma unroll
+            for (int e = 0; e < D; ++e) s += qr[j][e] * kr[e];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (cap > 0.0f) s = cap * tanhf(s / cap);
+            float mn = fmaxf(m[j], s);
+            float alpha = __expf(m[j] - mn), p = __expf(s - mn);
+            m[j] = mn;
+            l[j] = l[j] * alpha + p;
+#pragma unroll
+            for (int e = 0; e < D; ++e) acc[j][e] = acc[j][e] * alpha + p * vr[e];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ATT_GMAX; ++j) if (j < gb) {
+#pragma unroll
+        for (int e = 0; e < D; ++e) sm_a[warp][j][lane * D + e] = acc[j][e];
+        if (lane == 0) { sm_m[warp][j] = m[j]; sm_l[warp][j] = l[j]; }
+    }
+    __syncthreads();
+    for (int j = 0; j < gb; ++j) {
+        float M = -3.402823e38f;
+#pragma unroll
+        for (int w = 0; w < AD_WARPS; ++w) M = fmaxf(M, sm_m[w][j]);
+        float wt[AD_WARPS], L = 0.0f;
+#pragma unroll
+        for (int w = 0; w < AD_WARPS; ++w) {
+            wt[w] = sm_l[w][j] > 0.0f ? __expf(sm_m[w][j] - M) : 0.0f;
+            L += wt[w] * sm_l[w][j];
+        }
+        float* P = part + ((long long)(h0 + j) * nchunk_max + c) * (HD + 2);
+        for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+            float a = 0.0f;
+#pragma unroll
+            for (int w = 0; w < AD_WARPS; ++w) a += wt[w] * sm_a[w][j][d];
+            P[2 + d] = a;
+        }
+        if (threadIdx.x == 0) { P[0] = M; P[1] = L; }
+    }
+}
+template <typename T>
+__device__ void attn_dec_any(const float* q, const T* kc, const T* vc, float* part, int hd, int nh, int nkv,
+                             int n_pos, int nchunk_max, int gb, int chunk, int win, float cap) {
+    __shared__ __align__(16) float smem[2 * AD_WARPS * ATT_GMAX + AD_WARPS * ATT_GMAX * 256];
+    if (hd == 64)       attn_dec<64>(q, kc, vc, part, nh, nkv, n_pos, nchunk_max, gb, chunk, win, cap, smem);
+    else if (hd == 128) attn_dec<128>(q, kc, vc, part, nh, nkv, n_pos, nchunk_max, gb, chunk, win, cap, smem);
+    else                attn_dec<256>(q, kc, vc, part, nh, nkv, n_pos, nchunk_max, gb, chunk, win, cap, smem);
+}
+// Same arguments as fi_attn_part (ntok = 1); hd must be 64, 128 or 256.
+extern "C" __global__ void __launch_bounds__(128)
+fi_attn_dec(const float* q, const float* kc, const float* vc, float* part, int hd, int nh, int nkv,
+            int n_pos0, int nchunk_max, int gb, int chunk, int win, float cap) {
+    attn_dec_any(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk, win, cap);
+}
+extern "C" __global__ void __launch_bounds__(128)
+fi_attn_dec_h(const float* q, const unsigned short* kc, const unsigned short* vc, float* part, int hd, int nh,
+              int nkv, int n_pos0, int nchunk_max, int gb, int chunk, int win, float cap) {
+    attn_dec_any(q, kc, vc, part, hd, nh, nkv, n_pos0, nchunk_max, gb, chunk, win, cap);
 }
 
 // Prefill variant of fi_attn_part: a block takes R query rows = TQ tokens x gb
@@ -1549,13 +1760,13 @@ __device__ __forceinline__ unsigned pack_u16(unsigned short lo, unsigned short h
 // stays in registers and its C fragments are reused directly as the A
 // fragments of P V (FlashAttention-2 style).  Launch: grid (nchunks, nh / gb,
 // ceil(ntok / (64 / gb))), block 128.
-template <int HD>
+template <int HD, int BC = FA_BC>
 __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned short* vc, float* part,
                       int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok, int win, float cap) {
 #if __CUDA_ARCH__ >= 800
     constexpr int LD = HD + 8;                      // padded shared row (halves): conflict-free fragments
-    __shared__ __align__(16) unsigned short ks[FA_BC * LD];
-    __shared__ __align__(16) unsigned short vs[FA_BC * LD];
+    __shared__ __align__(16) unsigned short ks[BC * LD];
+    __shared__ __align__(16) unsigned short vs[BC * LD];
     const int tqk = FA_BR / gb;                     // tokens per block
     int c = blockIdx.x, h0 = blockIdx.y * gb, k0 = blockIdx.z * tqk;
     int t0 = c * ATT_CHUNK;
@@ -1591,10 +1802,10 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
     for (int d = 0; d < HD / 8; ++d) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.0f;
     float m[2] = {FA_NEG, FA_NEG}, l[2] = {0.0f, 0.0f};
 
-    for (int ta = t0; ta < t_end; ta += FA_BC) {
-        int nk = min(FA_BC, t_end - ta);
+    for (int ta = t0; ta < t_end; ta += BC) {
+        int nk = min(BC, t_end - ta);
         __syncthreads();
-        for (int e = tid; e < FA_BC * HD / 2; e += blockDim.x) {   // 2 halves per 32-bit word
+        for (int e = tid; e < BC * HD / 2; e += blockDim.x) {   // 2 halves per 32-bit word
             int j = e / (HD / 2), d2 = e % (HD / 2);
             unsigned kw = 0, vw = 0;
             if (j < nk) {                           // zero-fill past the end (no NaN in P V)
@@ -1607,9 +1818,9 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
         }
         __syncthreads();
 
-        float sc[FA_BC / 8][4];                     // S tile, 16 rows x 64 positions per warp
+        float sc[BC / 8][4];                     // S tile, 16 rows x 64 positions per warp
 #pragma unroll
-        for (int n = 0; n < FA_BC / 8; ++n) {
+        for (int n = 0; n < BC / 8; ++n) {
             sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
             const unsigned short* kr = ks + (n * 8 + gq) * LD + tq * 2;
 #pragma unroll
@@ -1618,7 +1829,7 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
         }
         float mx[2] = {FA_NEG, FA_NEG};
 #pragma unroll
-        for (int n = 0; n < FA_BC / 8; ++n)
+        for (int n = 0; n < BC / 8; ++n)
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int i = j >> 1, t = ta + n * 8 + tq * 2 + (j & 1);
@@ -1638,7 +1849,7 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
             l[i] *= alpha[i];
         }
 #pragma unroll
-        for (int n = 0; n < FA_BC / 8; ++n)
+        for (int n = 0; n < BC / 8; ++n)
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int i = j >> 1;
@@ -1652,7 +1863,7 @@ __device__ void fa_tc(const float* q, const unsigned short* kc, const unsigned s
             o[d][2] *= alpha[1]; o[d][3] *= alpha[1];
         }
 #pragma unroll
-        for (int s = 0; s < FA_BC / 16; ++s) {      // O += P V over 16 positions per step
+        for (int s = 0; s < BC / 16; ++s) {      // O += P V over 16 positions per step
             unsigned pa[4] = {pack_h2(sc[2 * s][0], sc[2 * s][1]), pack_h2(sc[2 * s][2], sc[2 * s][3]),
                               pack_h2(sc[2 * s + 1][0], sc[2 * s + 1][1]),
                               pack_h2(sc[2 * s + 1][2], sc[2 * s + 1][3])};
@@ -1693,6 +1904,14 @@ extern "C" __global__ void fi_fa_tc128(const float* q, const unsigned short* kc,
                                       float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok,
                                       int win, float cap) {
     fa_tc<128>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
+}
+// head_dim 256 (Gemma 2/3): 32-position K/V tiles keep shared memory at 33 KB
+// and the S tile small enough that Q (64 regs) and O (128 regs) stay in registers.
+extern "C" __global__ void __launch_bounds__(128)
+fi_fa_tc256(const float* q, const unsigned short* kc, const unsigned short* vc,
+            float* part, int nh, int nkv, int n_pos0, int nchunk_max, int gb, int ntok,
+            int win, float cap) {
+    fa_tc<256, 32>(q, kc, vc, part, nh, nkv, n_pos0, nchunk_max, gb, ntok, win, cap);
 }
 
 // Merge the chunks of fi_attn_part (chunk positions each).  Launch: grid (nh, ntok), block hd.

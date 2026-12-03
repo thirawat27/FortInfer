@@ -135,7 +135,7 @@ contains
     integer, parameter :: n_out = 45, n_tok = 37
     integer, parameter :: types(13) = [ggml_f32, ggml_f16, ggml_bf16, ggml_q4_0, ggml_q4_1, ggml_q5_0, &
                                        ggml_q5_1, ggml_q8_0, ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k]
-    integer, parameter :: sizes(2) = [512, 2304]
+    integer, parameter :: sizes(3) = [512, 2304, 640]   ! 640: partial last 256-step (Gemma 3)
     type(qmatrix_t) :: m
     real(sp), allocatable :: x(:,:), y(:,:), ref(:,:), r(:)
     logical :: ok
@@ -150,12 +150,13 @@ contains
       print '(a)', '  SKIP  GPU kernels (' // msg // ')'
       return
     end if
-    do si = 1, 2
+    do si = 1, size(sizes)
       n_in = sizes(si)
       allocate(x(n_in, n_tok), ref(n_out, n_tok), y(n_out, n_tok), r(4 * n_in * n_out))
       call random_number(x); x = x - 0.5_sp
       do k = 1, size(types)
         gt = types(k)
+        if (mod(n_in, 256) /= 0 .and. any(gt == [ggml_q2_k, ggml_q3_k, ggml_q4_k, ggml_q5_k, ggml_q6_k])) cycle
         call random_matrix(gt, n_in, n_out, r, m)
         do t = 1, n_tok
           call matvec(m, x(:, t), ref(:, t))
@@ -238,7 +239,7 @@ contains
   !> GPU attention kernels against CPU attention_gqa: decode (1 token) and
   !> prefill chunks crossing the 256-position chunk boundary, fp32 and fp16
   !> cache, tiled FP32 and tensor-core (mma f16) prefill, head_dim 64 and 128,
-  !> GQA ratio 4; head_dim 256 (Gemma 3, no tensor-core kernel); with and
+  !> GQA ratio 4; head_dim 256 (Gemma 2/3, 32-position tiles); with and
   !> without a sliding window of 100 positions plus a soft-cap (Gemma 2/3).
   subroutine test_gpu_attention()
     integer, parameter :: nh = 8, nkv = 2, pos0 = 300
@@ -267,7 +268,7 @@ contains
           call attention_gqa(q(:, :, t), k, v, hd, nh, nkv, npos, pos0 + t, att, ref(:, :, t), win, cap)
         end do
         do mode = 1, 3                       ! 1 fp32, 2 fp16 FP32-cores, 3 fp16 tensor cores
-          if (mode == 3 .and. (.not. gpu_has_tc() .or. ntok == 1 .or. hd == 256)) cycle
+          if (mode == 3 .and. (.not. gpu_has_tc() .or. ntok == 1)) cycle
           call gpu_set_tc(mode == 3)
           call gpu_attention_host(q, k, v, pos0, mode >= 2, o, win, cap)
           err = maxval(abs(o - ref))
