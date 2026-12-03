@@ -1,116 +1,174 @@
 # FortInfer vs llama.cpp
 
-Measured 2026-12-02 on the same laptop, with the same GGUF files and the same
-prompt length.
+Measured 2026-12-03 on one laptop. Both engines used the same GGUF files and
+the same prompt, run back to back.
 
 | | |
 |---|---|
-| CPU | AMD Ryzen 7 8845HS (8 cores / 16 threads), Windows 11 |
+| CPU | AMD Ryzen 7 8845HS (8 cores / 16 threads), Windows 11, on AC power |
 | GPU | NVIDIA RTX 4050 Laptop (6 GB, sm_89), driver 621.47 |
-| Model | Qwen3-0.6B, quantized to each type with `llama-quantize` (Q8_0: the original Qwen3-0.6B-Q8_0.gguf) |
-| Workload | 252-token prompt, 64 generated tokens, greedy |
-| FortInfer | `fortinfer -f prompt.txt -n 64 -t 0 -c 1024`, CPU = `-ngl 0`, GPU = `-ngl -1` (`tools/bench.ps1`) |
-| llama.cpp | build aa75ff3 (CUDA, MSVC). GPU: `llama-bench -p 252 -n 64 -ngl 99 -r 5`. CPU: `llama-bench -p 252 -n 64 -ngl 0 -dev none -t 12 -r 3` |
+| Models | Qwen3-0.6B, quantized to each type with `llama-quantize` (Q8_0: the original Qwen3-0.6B-Q8_0.gguf); gemma-3-270m-it Q8_0 (ggml-org) |
+| Workload | 252-token prompt (pp), 64 generated tokens (tg), greedy |
+| FortInfer | commit after `a805ff0` with the Q4_0/Q4_1 kernel fix. `fortinfer -f prompt.txt -n 64 -t 0 -c 1024`, CPU `-ngl 0`, GPU `-ngl -1`, default prefill batch 512 |
+| llama.cpp | build aa75ff3 (CUDA, MSVC). `llama-bench -p 252 -n 64 -r 3`, CPU `-ngl 0 -dev none -t 12`, GPU `-ngl 99` |
 
-FortInfer's CPU decode uses 12 of the 16 threads (3/4, see ARCHITECTURE.md
-decision 8), so llama.cpp's CPU run also uses 12 threads. With 16 threads,
-llama.cpp Q8_0 gives 544 prompt / 69.3 decode tok/s.
+## Method
 
-## Results (tok/s; ratio = FortInfer / llama.cpp)
+- **Same conditions:** for each model, the script runs FortInfer CPU, then
+  llama.cpp CPU, then FortInfer GPU, then llama.cpp GPU, one after the other.
+  A slow patch on the machine therefore hits both engines, not just one.
+- **What is reported:** FortInfer is the median of 3 runs (all 3 are listed in
+  [Raw runs](#raw-runs)). llama.cpp is llama-bench's average of 3.
+- **Thread count:** FortInfer's CPU decode uses 12 of the 16 threads (3/4, see
+  ARCHITECTURE.md decision 8), so llama.cpp also runs with `-t 12`.
+- **What the numbers include:** FortInfer's figures come from its CLI's
+  `[prompt]`/`[decode]` lines, which include sampling and detokenization.
+  `llama-bench` times the model alone, which slightly favours llama.cpp.
+- **CPU absolute numbers are lower than on 2026-12-02.** That is true for both
+  engines: llama.cpp Q8_0 decode went from 76 to 56 tok/s on the same binary.
+  Compare the ratios, not the absolute CPU numbers, against older tables.
+
+## Results (tok/s; % = FortInfer as a share of llama.cpp)
 
 ### GPU (everything offloaded)
 
-| Type | FI prompt | llama.cpp prompt | ratio | FI decode | llama.cpp decode | ratio |
+| Model | FI prompt | llama.cpp prompt | % | FI decode | llama.cpp decode | % |
 |---|---:|---:|---:|---:|---:|---:|
-| F16 | 616 | 12427 | 0.05 | 121 | 122 | **1.00** |
-| Q2_K | 3792 | 12051 | 0.31 | 223 | 292 | 0.76 |
-| Q3_K_M | 4239 | 14369 | 0.30 | 202 | 252 | 0.80 |
-| Q4_0 | 4100 | 15111 | 0.27 | 248 | 289 | 0.86 |
-| Q4_1 | 3093 | 14213 | 0.22 | 235 | 269 | 0.87 |
-| Q4_K_M | 3801 | 14696 | 0.26 | 217 | 261 | 0.83 |
-| Q5_0 | 3877 | 14264 | 0.27 | 227 | 255 | 0.89 |
-| Q5_1 | 3099 | 14856 | 0.21 | 218 | 273 | 0.80 |
-| Q5_K_M | 3594 | 15044 | 0.24 | 203 | 265 | 0.77 |
-| Q6_K | 4222 | 15139 | 0.28 | 201 | 245 | 0.82 |
-| Q8_0 | 3476 | 16129 | 0.22 | 186 | 218 | 0.85 |
+| Qwen3 F16 | 9,493 | 12,713 | **75 %** | 114.7 | 127.8 | **90 %** |
+| Qwen3 Q2_K | 7,971 | 12,484 | 64 % | 215.6 | 291.3 | 74 % |
+| Qwen3 Q3_K_M | 9,287 | 14,747 | 63 % | 200.9 | 253.2 | 79 % |
+| Qwen3 Q4_0 | 10,200 | 15,974 | 64 % | 231.1 | 286.4 | 81 % |
+| Qwen3 Q4_1 | 7,453 | 15,011 | 50 % | 226.1 | 281.2 | 80 % |
+| Qwen3 Q4_K_M | 8,756 | 15,542 | 56 % | 211.6 | 273.7 | 77 % |
+| Qwen3 Q5_0 | 9,440 | 15,388 | 61 % | 205.9 | 265.2 | 78 % |
+| Qwen3 Q5_1 | 6,893 | 14,258 | 48 % | 199.7 | 258.6 | 77 % |
+| Qwen3 Q5_K_M | 8,492 | 15,371 | 55 % | 190.2 | 245.6 | 77 % |
+| Qwen3 Q6_K | 9,751 | 13,838 | 70 % | 188.1 | 236.9 | 79 % |
+| Qwen3 Q8_0 | 8,027 | 15,119 | 53 % | 163.9 | 204.3 | 80 % |
+| Gemma 3 270M Q8_0 | 3,977 | 30,466 | 13 % | 289.6 | 370.0 | 78 % |
 
 ### CPU only
 
-| Type | FI prompt | llama.cpp prompt | ratio | FI decode | llama.cpp decode | ratio |
+| Model | FI prompt | llama.cpp prompt | % | FI decode | llama.cpp decode | % |
 |---|---:|---:|---:|---:|---:|---:|
-| F16 | 200 | 344 | 0.58 | 29.5 | 43.5 | 0.68 |
-| Q2_K | 262 | 773 | 0.34 | 37.8 | 136 | 0.28 |
-| Q3_K_M | 261 | 822 | 0.32 | 40.3 | 122 | 0.33 |
-| Q4_0 | 265 | 653 | 0.41 | 49.4 | 121 | 0.41 |
-| Q4_1 | 251 | 329 | 0.76 | 47.1 | 95.1 | 0.50 |
-| Q4_K_M | 259 | 932 | 0.28 | 52.8 | 105 | 0.50 |
-| Q5_0 | 211 | 412 | 0.51 | 37.0 | 82.9 | 0.45 |
-| Q5_1 | 207 | 266 | 0.78 | 34.0 | 90.4 | 0.38 |
-| Q5_K_M | 249 | 722 | 0.34 | 41.8 | 92.8 | 0.45 |
-| Q6_K | 190 | 710 | 0.27 | 36.1 | 85.3 | 0.42 |
-| Q8_0 | 250 | 476 | 0.53 | 62.0 | 76.4 | 0.81 |
+| Qwen3 F16 | 190 | 259 | 73 % | 19.0 | 29.9 | 64 % |
+| Qwen3 Q2_K | 212 | 577 | 37 % | 29.5 | 108.2 | 27 % |
+| Qwen3 Q3_K_M | 215 | 581 | 37 % | 26.7 | 91.9 | 29 % |
+| Qwen3 Q4_0 | 203 | 538 | 38 % | 32.5 | 82.1 | 40 % |
+| Qwen3 Q4_1 | 206 | 277 | 74 % | 31.1 | 87.5 | 36 % |
+| Qwen3 Q4_K_M | 210 | 769 | 27 % | 43.3 | 86.6 | 50 % |
+| Qwen3 Q5_0 | 159 | 333 | 48 % | 28.4 | 75.3 | 38 % |
+| Qwen3 Q5_1 | 165 | 208 | **79 %** | 25.4 | 71.2 | 36 % |
+| Qwen3 Q5_K_M | 201 | 559 | 36 % | 32.5 | 71.8 | 45 % |
+| Qwen3 Q6_K | 160 | 598 | 27 % | 25.6 | 73.1 | 35 % |
+| Qwen3 Q8_0 | 208 | 378 | 55 % | 44.3 | 55.5 | **80 %** |
+| Gemma 3 270M Q8_0 | 473 | 1,272 | 37 % | 86.0 | 106.4 | **81 %** |
 
 ### Summary
 
-| | FortInfer / llama.cpp |
-|---|---|
-| GPU decode | **76–100 %** (F16 equal) |
-| GPU prefill | 21–31 % (F16: 5 %) |
-| CPU decode | 28–81 % (best: Q8_0, F16) |
-| CPU prefill | 27–78 % |
+| | FortInfer / llama.cpp | Best | Weakest |
+|---|---|---|---|
+| GPU decode | **74–90 %** | F16 90 % | Q2_K 74 % |
+| GPU prompt (Qwen3) | **48–75 %** | F16 75 %, Q6_K 70 % | Q5_1 48 % |
+| CPU decode | 27–81 % | Gemma3 81 %, Q8_0 80 % | Q2_K 27 % |
+| CPU prompt | 27–79 % | Q5_1 79 %, Q4_1 74 % | Q4_K, Q6_K 27 % |
 
 ### Correctness
 
-Greedy output is byte-identical between FortInfer's CPU and GPU backends for
-every type except Q4_1. There the GPU prefill quantizes the activations to
-int8 per 32 values, which changes the text slightly; with `--no-mmq --kv-f32`
-(FP32 prefill) the GPU output matches the CPU again. The GPU kernels are also
-checked against the CPU kernels in `build.ps1 -Test` (12 weight types ×
-mat-vec / dp4a / FP32 / tensor-core mat-mul).
+- **CPU vs GPU:** FortInfer's greedy output is byte-identical on CPU and GPU
+  for 11 of the 12 models. Q4_1 is the exception: the GPU prefill quantizes
+  activations to int8 per 32 values, which changes the text slightly. With
+  `--no-mmq --kv-f32` (FP32 prefill) it matches the CPU again.
+- **Kernel tests:** `build.ps1 -Test` checks every GPU kernel against the CPU
+  kernels. That covers 13 weight types × mat-vec / dp4a / FP32 / tensor-core
+  mat-mul, plus attention with and without sliding window and softcap at
+  head_dim 64/128/256.
+- **Gemma 3 vs llama.cpp:** on a 2,652-token prompt (longer than the 512-token
+  window), FortInfer's text matches llama.cpp's.
 
-## FortInfer before and after the performance pass
+## FortInfer over time (GPU, same workload)
 
-Same workload. "Before" is the tree before the decode work (persistent CPU
-thread team, CUDA graphs, new mat-vec kernels, adaptive attention chunk) and
-before the Q2_K/Q3_K tensor-core prefill.
+| Type | Prompt: before perf work | 2026-12-02 | **now** | Decode: before | **now** |
+|---|---:|---:|---:|---:|---:|
+| F16 | 648 | 616 | **9,493** | 58 | 115 |
+| Q2_K | 614 | 3,792 | **7,971** | 69 | 216 |
+| Q3_K_M | 913 | 4,239 | **9,287** | 82 | 201 |
+| Q4_0 | 4,079 | 4,100 | **10,200** | 142 | 231 |
+| Q4_1 | 3,087 | 3,093 | **7,453** | 141 | 226 |
+| Q4_K_M | 3,806 | 3,801 | **8,756** | 138 | 212 |
+| Q5_0 | 3,871 | 3,877 | **9,440** | 133 | 206 |
+| Q5_1 | 3,101 | 3,099 | **6,893** | 135 | 200 |
+| Q5_K_M | 3,597 | 3,594 | **8,492** | 132 | 190 |
+| Q6_K | 4,221 | 4,222 | **9,751** | 127 | 188 |
+| Q8_0 | | 3,476 | **8,027** | | 164 |
 
-| Type | CPU decode | GPU decode | GPU prompt |
-|---|---|---|---|
-| F16 | 21.7 → 29.5 | 58 → 121 | 648 → 616 |
-| Q2_K | 23.9 → 37.8 | 69 → 223 | 614 → **3792** |
-| Q3_K_M | 27.4 → 40.3 | 82 → 202 | 913 → **4239** |
-| Q4_0 | 22.2 → 49.4 | 142 → 248 | 4079 → 4100 |
-| Q4_1 | 21.8 → 47.1 | 141 → 235 | 3087 → 3093 |
-| Q4_K_M | 32.6 → 52.8 | 138 → 217 | 3806 → 3801 |
-| Q5_0 | 11.6 → 37.0 | 133 → 227 | 3871 → 3877 |
-| Q5_1 | 13.0 → 34.0 | 135 → 218 | 3101 → 3099 |
-| Q5_K_M | 26.8 → 41.8 | 132 → 203 | 3597 → 3594 |
-| Q6_K | 26.1 → 36.1 | 127 → 201 | 4221 → 4222 |
+From 2026-12-02 to now:
+
+- **Prompt speed went up about 2–15×.** Three changes did it: a register
+  prefetch in the int8 tensor-core mat-mul, a new f16/bf16 tensor-core
+  mat-mul (F16: 616 → 9,493), and a default prefill batch of 512 instead of 64.
+- **The GPU prompt gap to llama.cpp closed** from 21–31 % of llama.cpp to
+  48–75 %.
+
+A note on Q4_0/Q4_1 on the CPU: an earlier CPU kernel rewrite (a 16-lane
+vector accumulator) halved their decode speed. The original loop is back.
+Back to back, Q4_0 decode went from 5.5–11.5 tok/s to 22.6–31.3 tok/s; the old
+build gave 23.8–28.3. The other rewritten kernels are equal to the old ones or
+faster: Q2_K about +30 %, and F16/Q4_K/Q5_K/Q6_K the same within noise.
 
 ## Where the remaining gap is
 
-- **GPU prefill (3–5×).** FortInfer's int8 tensor-core mat-mul uses one fixed
-  64 × 32 tile and decodes each weight super-block into shared memory per
-  block. *Inferred, not profiled against llama.cpp:* llama.cpp's MMQ picks
-  larger tiles per shape and overlaps loads with compute. F16/BF16 still run
-  the FP32 mat-mul (20× gap); an f16 `mma` kernel is the next step.
-- **GPU decode (0.8–0.9×).** *Inferred:* each layer still launches separate
-  norm, RoPE, bias and residual-add kernels, which llama.cpp fuses.
-- **CPU (0.3–0.8×).** The CPU kernels keep activations in FP32 and rely on
-  gfortran auto-vectorisation; llama.cpp quantizes activations to int8 and
-  uses hand-written AVX2/AVX-512 integer dot products. The gap is largest
-  where FortInfer has no fused kernel at all (Q2_K, Q3_K: ~0.3×).
+- **Gemma 3 GPU prefill (13 %).** Gemma 3 270M has head_dim 256, so prefill
+  attention takes the FP32 tile kernel instead of tensor cores (head_dim 64/128
+  only). On a model this small, attention and the 262k-row output head
+  dominate. A head_dim-256 tensor-core attention kernel is the next step.
+- **GPU prefill (48–75 %).** FortInfer's int8 MMQ uses one fixed tile shape.
+  *Inferred, not profiled against llama.cpp:* llama.cpp picks tile sizes per
+  shape and uses stream-K. The types with a min term (Q4_1, Q5_1) are weakest.
+- **GPU decode (74–90 %).** *Inferred:* each layer still launches separate
+  norm, RoPE and residual-add kernels, which llama.cpp fuses.
+- **CPU (27–81 %).**
+  - Decode keeps activations in FP32 and relies on gfortran's
+    auto-vectorisation.
+  - llama.cpp quantizes activations to int8 and uses hand-written AVX2/AVX-512
+    integer dot products.
+  - An int8-activation kernel was tried and was slower with gfortran (no VNNI
+    dot product from the compiler).
+  - Prefill gaps are largest for the K-quants (27–37 %).
+
+## Raw runs
+
+FortInfer, 3 runs each (tok/s), in the order run:
+
+| Model | CPU prompt | CPU decode | GPU prompt | GPU decode |
+|---|---|---|---|---|
+| Qwen3 F16 | 189.7 / 192.5 / 188.3 | 19.0 / 18.1 / 23.0 | 9,487 / 9,505 / 9,493 | 114.7 / 114.5 / 116.1 |
+| Qwen3 Q2_K | 197.4 / 218.7 / 212.2 | 31.1 / 29.5 / 29.5 | 6,532 / 8,026 / 7,971 | 209.0 / 215.6 / 216.6 |
+| Qwen3 Q3_K_M | 214.9 / 218.7 / 214.8 | 30.5 / 26.6 / 26.7 | 7,703 / 9,287 / 9,326 | 195.4 / 202.7 / 200.9 |
+| Qwen3 Q4_0 | 219.2 / 203.0 / 196.3 | 34.7 / 31.8 / 32.5 | 8,428 / 10,200 / 10,223 | 231.1 / 247.7 / 227.8 |
+| Qwen3 Q4_1 | 198.4 / 208.9 / 205.7 | 31.1 / 35.1 / 28.8 | 6,149 / 7,512 / 7,453 | 226.1 / 237.4 / 218.9 |
+| Qwen3 Q4_K_M | 210.3 / 197.5 / 225.1 | 43.3 / 39.8 / 44.5 | 7,292 / 8,815 / 8,756 | 211.6 / 207.6 / 214.0 |
+| Qwen3 Q5_0 | 172.0 / 159.2 / 156.8 | 28.5 / 29.2 / 25.9 | 7,865 / 9,440 / 9,469 | 206.0 / 204.7 / 218.0 |
+| Qwen3 Q5_1 | 164.6 / 160.1 / 170.8 | 23.0 / 25.4 / 28.6 | 6,139 / 7,496 / 6,893 | 203.0 / 199.7 / 189.1 |
+| Qwen3 Q5_K_M | 201.0 / 208.5 / 199.7 | 33.5 / 32.5 / 26.8 | 7,045 / 8,492 / 8,533 | 189.4 / 190.2 / 199.1 |
+| Qwen3 Q6_K | 151.8 / 161.5 / 160.1 | 25.6 / 28.4 / 25.0 | 8,266 / 9,943 / 9,751 | 188.1 / 195.0 / 166.7 |
+| Qwen3 Q8_0 | 208.5 / 192.4 / 211.9 | 44.3 / 38.5 / 44.9 | 6,694 / 8,087 / 8,027 | 164.1 / 163.9 / 163.9 |
+| Gemma 3 270M Q8_0 | 439.9 / 473.1 / 484.2 | 80.6 / 93.3 / 86.0 | 3,653 / 4,034 / 3,977 | 296.4 / 289.6 / 289.6 |
+
+The first GPU prompt run of each model is 15–20 % slower: it pays for the PTX
+JIT and the first CUDA allocations.
 
 ## Reproduce
 
 ```powershell
 ./build.ps1
-./tools/bench.ps1 -Models D:\models\qwen3-*.gguf -Prompt prompt.txt
-llama-bench -m D:\models\qwen3-Q4_0.gguf -p 252 -n 64 -ngl 99 -r 5
+# FortInfer: CPU and GPU speed, plus the CPU = GPU output check
+./tools/bench.ps1 -Models D:\models\*.gguf -Prompt prompt.txt
+# llama.cpp
+llama-bench -m D:\models\qwen3-Q4_0.gguf -p 252 -n 64 -ngl 99 -r 3
 llama-bench -m D:\models\qwen3-Q4_0.gguf -p 252 -n 64 -ngl 0 -dev none -t 12 -r 3
 ```
 
-Laptop GPU decode varies by about ±10–20 % between runs (clocks, power
-limits). FortInfer reads its numbers from the CLI's `[prompt]`/`[decode]`
-lines, which include sampling and detokenization; `llama-bench` measures
-the model only, which slightly favours llama.cpp on decode.
+Laptop speeds vary by about ±10–20 % between runs (clocks, temperature, power
+limits, background load), and CPU numbers vary more. Run several times and
+compare medians.

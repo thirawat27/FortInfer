@@ -582,27 +582,28 @@ contains
     real(sp),    intent(in)  :: x(:), xs(:)
     real(sp),    intent(out) :: y(:)
     integer      :: j, b, l, o, xo, nb
-    real(sp)     :: accs, d, m, av(16)
+    real(sp)     :: acc, s, d, m
 
     ! The nibble ops stay in int8 (no widening to int32), which vectorizes better.
-    ! av is a 16-lane vector accumulator: one horizontal sum per row instead of
-    ! one per 32-weight block.
+    ! Keep the scalar per-block sum here: a 16-lane vector accumulator (as in the
+    ! K-quant kernels) halved Q4_0/Q4_1 decode in the threaded path (2026-12-03).
     nb = n_in / 32
-    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, accs, d, m, av) &
+    do concurrent (j = 1:size(q, 2)) default(none) local(b, l, o, xo, acc, s, d, m) &
         shared(q, x, xs, y, nb, bb, qo, off, has_m)
-      av = 0.0_sp; accs = 0.0_sp
+      acc = 0.0_sp
       do b = 0, nb - 1
         o = b * bb; xo = b * 32
         d = f16_bytes(q(o + 1, j), q(o + 2, j))
         m = 0.0_sp
         if (has_m) m = f16_bytes(q(o + 3, j), q(o + 4, j))
+        s = 0.0_sp
         do l = 1, 16
-          av(l) = av(l) + d * (real(iand(q(o + qo + l, j), 15_i8), sp) * x(xo + l) &
-                             + real(ishft(q(o + qo + l, j), -4), sp) * x(xo + 16 + l))
+          s = s + real(iand(q(o + qo + l, j), 15_i8), sp) * x(xo + l) &
+                + real(ishft(q(o + qo + l, j), -4), sp) * x(xo + 16 + l)
         end do
-        accs = accs + (m - d * real(off, sp)) * xs(b + 1)
+        acc = acc + d * s + (m - d * real(off, sp)) * xs(b + 1)
       end do
-      y(j) = sum(av) + accs
+      y(j) = acc
     end do
   end subroutine matvec_q4x
 

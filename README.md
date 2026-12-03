@@ -18,7 +18,7 @@ fortinfer -m Qwen3-0.6B-Q8_0.gguf -p "Explain why the sky is blue." --chat -ngl 
 ```
 
 FortInfer runs the same GGUF files as llama.cpp. It decodes on an NVIDIA GPU at
-**76–99 % of llama.cpp's speed**, and every line of the engine is Fortran:
+**74–90 % of llama.cpp's speed**, and every line of the engine is Fortran:
 the GGUF parser, the tokenizers, the quantized kernels, the sampler, and the
 CUDA driver-API host code that launches hand-written tensor-core kernels.
 
@@ -27,9 +27,9 @@ CUDA driver-API host code that launches hand-written tensor-core kernels.
 - **Single static binary.** Copy `fortinfer.exe` (or `fortinfer`) anywhere and
   run it. No Python, no CUDA runtime, no DLLs. The NVIDIA driver is loaded at
   run time, so the same binary falls back to the CPU on machines without one.
-- **Close to llama.cpp on the GPU.** Decode runs at 76–99 % of llama.cpp
-  (F16 matches it) and prompt processing reaches 6,000–8,200 tok/s on a laptop
-  RTX 4050.
+- **Close to llama.cpp on the GPU.** Decode runs at 74–90 % of llama.cpp and
+  prompt processing reaches 6,900–10,200 tok/s (48–75 % of llama.cpp) on a
+  laptop RTX 4050.
 - **Real tensor-core kernels.** The int8 `mma.sync` MMQ mat-mul covers all 10
   quant types, the f16/bf16 tensor-core mat-mul covers F16/BF16, and
   FlashAttention-2-style prefill attention runs on tensor cores. Decode runs
@@ -82,48 +82,56 @@ Thai, CJK and other UTF-8 text works on the Windows command line as well:
 
 ## Performance
 
-Laptop: Ryzen 7 8845HS (8C/16T) and RTX 4050 Laptop GPU (6 GB). Model:
-Qwen3-0.6B in every quant type, 252-token prompt, 64 greedy tokens. llama.cpp
-build aa75ff3 (CUDA) runs on the same machine with the same GGUF files.
-**%** = FortInfer as a share of llama.cpp. The method is in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Laptop: Ryzen 7 8845HS (8C/16T) and RTX 4050 Laptop GPU (6 GB). Models:
+Qwen3-0.6B in every quant type and Gemma 3 270M. Workload: 252-token prompt,
+64 greedy tokens. llama.cpp build aa75ff3 (CUDA) ran on the same machine with
+the same GGUF files, back to back with FortInfer. **%** is FortInfer as a share
+of llama.cpp. Raw runs and the method are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) (measured 2026-12-03).
+
+| | FortInfer vs llama.cpp |
+|---|---|
+| GPU decode | **74–90 %** |
+| GPU prompt (Qwen3) | **48–75 %** |
+| CPU decode | 27–81 % |
+| CPU prompt | 27–79 % |
 
 ### GPU (`-ngl -1`; llama.cpp `-ngl 99`)
 
-| Type | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
+| Model | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
 |---|---:|---:|---:|---:|
-| F16 | 7,509 | 60 % | 121 | **99 %** |
-| Q2_K | 6,441 | 53 % | 223 | 76 % |
-| Q3_K_M | 7,596 | 53 % | 202 | 80 % |
-| Q4_0 | 8,117 | 54 % | 248 | 86 % |
-| Q4_1 | 6,145 | 43 % | 235 | 87 % |
-| Q4_K_M | 7,214 | 49 % | 217 | 83 % |
-| Q5_0 | 7,834 | 55 % | 227 | **89 %** |
-| Q5_1 | 6,184 | 42 % | 218 | 80 % |
-| Q5_K_M | 6,969 | 46 % | 203 | 77 % |
-| Q6_K | 8,230 | 54 % | 201 | 82 % |
-| Q8_0 | 6,727 | 42 % | 186 | 85 % |
+| Qwen3 F16 | 9,493 | **75 %** | 114.7 | **90 %** |
+| Qwen3 Q2_K | 7,971 | 64 % | 215.6 | 74 % |
+| Qwen3 Q3_K_M | 9,287 | 63 % | 200.9 | 79 % |
+| Qwen3 Q4_0 | 10,200 | 64 % | 231.1 | 81 % |
+| Qwen3 Q4_1 | 7,453 | 50 % | 226.1 | 80 % |
+| Qwen3 Q4_K_M | 8,756 | 56 % | 211.6 | 77 % |
+| Qwen3 Q5_0 | 9,440 | 61 % | 205.9 | 78 % |
+| Qwen3 Q5_1 | 6,893 | 48 % | 199.7 | 77 % |
+| Qwen3 Q5_K_M | 8,492 | 55 % | 190.2 | 77 % |
+| Qwen3 Q6_K | 9,751 | 70 % | 188.1 | 79 % |
+| Qwen3 Q8_0 | 8,027 | 53 % | 163.9 | 80 % |
+| Gemma 3 270M Q8_0 | 3,977 | 13 % | 289.6 | 78 % |
 
-Prompt speed comes from the latest kernels: int8 tensor-core MMQ with register
-prefetch, the f16/bf16 tensor-core mat-mul, and a 512-token prefill batch.
-Before that work it was 600–4,200 tok/s. Decode numbers are from the run in
-docs/BENCHMARKS.md.
+Prompt speed went up 2–15× in the latest work: register prefetch in the int8
+tensor-core MMQ, a new f16/bf16 tensor-core mat-mul (F16: 616 → 9,493 tok/s),
+and a 512-token prefill batch. Gemma 3 prefill is still slow because its
+head_dim 256 falls back to FP32 attention tiles.
 
 ### CPU only (`-ngl 0`; llama.cpp `-dev none -t 12`)
 
-| Type | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
+| Model | Prompt tok/s | vs llama.cpp | Decode tok/s | vs llama.cpp |
 |---|---:|---:|---:|---:|
-| F16 | 200 | 58 % | 29.5 | 68 % |
-| Q4_0 | 265 | 41 % | 49.4 | 41 % |
-| Q4_K_M | 259 | 28 % | 52.8 | 50 % |
-| Q5_1 | 207 | 78 % | 34.0 | 38 % |
-| Q8_0 | 250 | 53 % | 62.0 | **81 %** |
+| Qwen3 F16 | 190 | 73 % | 19.0 | 64 % |
+| Qwen3 Q4_0 | 203 | 38 % | 32.5 | 40 % |
+| Qwen3 Q4_K_M | 210 | 27 % | 43.3 | 50 % |
+| Qwen3 Q5_1 | 165 | **79 %** | 25.4 | 36 % |
+| Qwen3 Q8_0 | 208 | 55 % | 44.3 | **80 %** |
+| Gemma 3 270M Q8_0 | 473 | 37 % | 86.0 | **81 %** |
 
-All 11 types are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). These CPU
-numbers were measured before the latest CPU kernel pass (vector accumulators,
-fused Q2_K/Q3_K). In single-thread A/B runs that pass made Q4_K about 35 %
-faster and Q3_K/Q6_K about 15 % faster; the end-to-end CPU table has not been
-re-measured yet.
+All 12 models are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). The machine's
+CPU ran slower that day for both engines (llama.cpp Q8_0 decode 56 tok/s
+against 76 a day earlier), so compare the ratios.
 
 ### Long context (Qwen3-0.6B Q8_0, GPU, fp16 KV)
 
@@ -335,7 +343,8 @@ installer/fortinfer.iss       Windows installer (Inno Setup)
   27B (different attention scale), Phi, MoE and multimodal models are not
   supported yet.
 - **Quantization:** IQ* types are not supported.
-- **Speed:** GPU prefill is at 42–60 % of llama.cpp and CPU is at 28–81 %.
+- **Speed:** GPU prefill is at 48–75 % of llama.cpp (Gemma 3: 13 %, no
+  head_dim-256 tensor-core attention yet) and CPU is at 27–81 %.
   Closing these gaps is the main focus.
 - **RoPE:** YaRN and LongRoPE scaling are not implemented (linear scaling is).
 - **Context shift** forgets the dropped tokens; there is no summarisation.
